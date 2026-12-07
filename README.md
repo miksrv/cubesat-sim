@@ -131,9 +131,10 @@ satellite idle), `DEMO` (the desk, satellite on show), `EXPO` (an access point i
 first three collapsed into `GROUND`, and the `external_units` registry that started and stopped the
 foreign services is gone — `profiles.yaml` refuses the key.
 
-**`GROUND` joins a saved network, or becomes one.** `HOSTD` turns the radio on and waits up to
-`fallback_after_sec` (60 s) for NetworkManager to join any network it remembers. If none answers —
-the satellite was switched on somewhere new — it raises its own access point, the `cubesat-ap`
+**`GROUND` joins a saved network, or becomes one.** `HOSTD` turns the radio on and, unless it is
+already connected, raises every Wi-Fi connection NetworkManager has saved by name, one after another,
+the whole list `fallback_attempts` (2) times, with up to 30 s per attempt. If none of them will have
+it — the satellite was switched on somewhere new — it raises its own access point, the `cubesat-ap`
 connection `scripts/install.sh` created, and the dashboard is at the address on the sticker.
 `host_status.network.fallback` says which happened. The choice is made once per apply and never
 revisited: one Wi-Fi radio cannot look for the home network while it is an access point without
@@ -406,7 +407,7 @@ Two responsibilities, one owner of the camera:
 
 **A mission photographs itself, and there is no timelapse command** (decided 2026-09-01). While DHS
 reports an open mission and the state permits the camera, a frame is taken every
-`photos.mission_interval_sec` (300 s) and filed under the mission; it stops when the mission closes,
+`photos.mission_interval_sec` (30 s) and filed under the mission; it stops when the mission closes,
 resumes after a `LOW_POWER` dip recovers, and needs nobody to have remembered anything before
 walking out of the house. `start_timelapse`/`stop_timelapse` are gone: the automatic series was the
 only use they had.
@@ -574,7 +575,7 @@ age that says exactly how stale.
 |---|---|---|
 | `ping` | nothing — the transmission arriving *is* the answer | — |
 | `pos` | `lat= lon= fix= age=`, plus `alt=` and `sat=` when the fix carries them | `ok=0 err=nodata` |
-| `sys` | `cpu= ram= disk= up=`, plus `tc=` where the SoC reports one | never: local `psutil`, no cache |
+| `sys` | `cpu= ram= disk= up=`, plus `tc=` where the SoC reports one; then `wifi=` (`client`, `ap`, `ap-fb` for the fallback access point, `off`), `ssid=` (left out if it has a space) and `ip=` from HOSTD's `host_status` — where to point a browser when the dashboard will not open | never for the first four: local `psutil`. The network as of HOSTD's last apply |
 | `env` | `age= tc= rh= hpa= lux=` | `ok=0 err=nodata` |
 | `mission` | `m=` and `rows=` | `ok=0 err=nodata` — no mission is open |
 
@@ -603,6 +604,8 @@ The satellite carries **no UI code**. This service serves a static build and rea
 | `/api/missions/<id>` | One mission: the summary, its telemetry oldest-first, its `attitude` samples and its `radio` traffic. The radio rows are there so a replay shows the link of the trip rather than leaving that one widget reading the live satellite |
 | `/api/missions/<id>/export` | The same body as a download — one endpoint backs both "keep a copy of this walk" and "produce the file the public demo replays". It carries no photographs; the two endpoints below are where those live |
 | `/api/missions/<id>/photos`, `/api/photos/<id>/<name>` | The mission's photographs |
+| `/api/video` | Live camera video (MJPEG, for an `<img>`), passed through from PAYLOAD — see [Live video](#live-video). A refusal comes back as PAYLOAD gave it: `403` with a `reason_code` (`profile`, `state`, `camera`), `503` when busy or not running |
+| `/api/contract` | The [wire contract](#the-wire-contract) this satellite speaks, so a dashboard can tell it is talking to one newer than it was built against |
 
 **There is no `/api/command`, and there is no `DELETE`.** A command from the dashboard goes onto `cubesat/command` over the browser's own broker connection — the same topic a laptop, the CLI and an uplink relayed off the radio all use. Nothing downstream knows it came from a browser, and this service needs no write path at all. That includes erasing a mission: the archive dialog publishes `delete_mission` and DHS, which owns the file, performs it — see [DHS](#dhs).
 
@@ -612,7 +615,11 @@ The satellite carries **no UI code**. This service serves a static build and rea
 
 **A purged mission is not an empty one.** The summary always travels with the detail, because empty arrays alone cannot say *why* they are empty: aged out, recorded before the `attitude` table existed, or never recorded anything. `purged_at` and `rows` are what separate them.
 
-Deploy the interface with `scripts/deploy-dashboard.sh` from a machine that has the groundstation checkout — it builds with `PUBLIC_SOURCE=live` and rsyncs `client/dist/` into place. The service reads from disk per request, so no restart is needed.
+Deploy the interface with `scripts/deploy-dashboard.sh <tag|latest> user@host`: it downloads
+`dashboard-live.tar.gz` from that cubesat-groundstation release (built by its CI with
+`PUBLIC_SOURCE=live`) and rsyncs it into place, so a deploy needs curl and rsync and nothing else.
+Passing a path to a groundstation checkout instead builds that checkout locally, for something
+unreleased. The service reads from disk per request, so no restart is needed.
 
 **Address:** `http://cubesat.local`. The bare `http://cubesat` is unreliable in client mode, where resolution goes through mDNS — `cubesat.local` is what actually works from a phone or a tablet, and is what belongs on a demo card. On the access point NetworkManager's own `dnsmasq` serves the network, and `cubesat.local` still resolves through Avahi.
 
@@ -832,6 +839,30 @@ a start, an end, and a reason it ended.
 
 ---
 
+## The wire contract
+
+The dashboard lives in another repository and reads every topic below, so the two have to agree on
+topics, fields, types, enum values and the command vocabulary. Since 2026-12-06 that agreement is
+**data, checked on both sides**, rather than two careful spellings:
+
+- `src/cubesat/common/contract.py` states it as JSON Schema: one schema per topic, the REST rows
+  (`/api/telemetry`, `/api/missions`), and every command with its parameters and compact lines.
+- **This repository checks it against the code.** Every payload any service publishes anywhere in
+  the test suite is validated (`tests/conftest.py` → `wire_contract`), so a field added to a
+  payload and not to the schema, or a schema promising a field nobody sends, fails `pytest`. The
+  compact lines are run through `comms/compact.py` when the document is built, so the JSON beside
+  each is what the radio really relays.
+- `python -m cubesat.contract > contract.json` writes the whole document; CI attaches it to every
+  release (`.github/workflows/release.yml`), and the running satellite serves it at `/api/contract`.
+- **cubesat-groundstation checks itself against it**: it keeps a copy (`yarn contract:update <tag>`)
+  and its tests hold its topic table, enums, command names, console vocabulary and every decoder
+  against it — a decoder that ignores a field must say why, and one reading a field nobody sends
+  fails. Live, it asks `/api/contract` and says in the console when the versions disagree.
+
+`CONTRACT_VERSION` is semver for the wire, separate from the package's: removing or renaming a
+topic, field, enum value or command, or changing a type, is **major**; adding one is **minor**.
+`cubesat/host/command` is not in it — root's inbox, which no ground client may write.
+
 ## MQTT Topic Reference
 
 All topic strings are defined in `src/cubesat/common/topics.py` (`TOPICS` dict). Always import from there — never hardcode topic strings.
@@ -839,6 +870,7 @@ All topic strings are defined in `src/cubesat/common/topics.py` (`TOPICS` dict).
 | `TOPICS` key | Topic string | Publisher | On-satellite subscribers | Retained |
 |---|---|---|---|---|
 | `command` | `cubesat/command` | any ground client, or COMMS relaying an uplink | OBC, PAYLOAD, COMMS | no |
+| `command_result` | `cubesat/command/result` | whichever service handled the command (OBC, HOSTD, PAYLOAD, COMMS, DHS) | — (ground clients only) | no |
 | `host_command` | `cubesat/host/command` | OBC | HOSTD | no |
 | `host_status` | `cubesat/host/status` | HOSTD | OBC, DHS | **yes** |
 | `obc_status` | `cubesat/obc/status` | OBC | EPS, ADCS, PAYLOAD, DHS, COMMS | **yes** |
@@ -914,7 +946,7 @@ Published retained after every profile application. `profile` versus `profile_re
   "timestamp": 1741863600.0,
   "profile": "GROUND",
   "profile_requested": "GROUND",
-  "network": {"mode": "ap", "ssid": "cubesat", "clients": 2, "fallback": true},
+  "network": {"mode": "ap", "ssid": "CubeSat", "clients": 2, "fallback": true, "address": "192.168.66.1"},
   "units": {"cubesat@adcs.service": "active", "cubesat-dashboard.service": "active"},
   "governor": "ondemand",
   "ttl_expires_at": 1741899600.0,
@@ -931,8 +963,11 @@ Published retained after every profile application. `profile` versus `profile_re
 }
 ```
 
-`network` carries `mode`, `ssid`, `clients` and `fallback` — true when `mode` is `ap` because a
-client profile found no saved network, rather than because a profile asked for an access point; anything that went wrong applying the network
+`network` carries `mode`, `ssid`, `clients`, `fallback` — true when `mode` is `ap` because a
+client profile found no saved network, rather than because a profile asked for an access point —
+and `address`, the interface's IPv4 address without the prefix (2026-12-06). `ssid` is read off the
+radio in both modes: in `client` it is the network that was joined, which until 2026-12-06 was not
+reported at all. Both are null when they cannot be read. Anything that went wrong applying the network
 mode is reported in the top-level `errors` list along with every other failure, so there is one
 place to look.
 
@@ -1099,6 +1134,7 @@ which is the case `DEPLOY` exists for.
   "camera": {"device": "Camera Module V2", "present": true},
   "storage": {"free_mb": 21493.7, "min_free_mb": 512.0, "blocked": false},
   "mission_photos": {"active": false, "interval_sec": null, "frames": 0, "reason": null},
+  "live_video": {"permitted": true, "active": false, "viewers": 0, "max_session_sec": 300.0},
   "mission_id": 42,
   "photo_dir": "/var/lib/cubesat/photos/42"
 }
@@ -1138,14 +1174,39 @@ the tmpfs a photograph goes to when nothing is being recorded.
 
 **The camera is opened on demand and given back when idle.** An open Picamera2 runs its ISP loops —
 metering, white balance, the preview stream — continuously, which is SoC heat on a satellite that
-may not take a photo for hours. After `camera.idle_close_sec` (default 60 s) without a capture the
+may not take a photo for hours. After `camera.idle_close_sec` (default 20 s) without a capture the
 sensor is closed; the next capture re-opens it, which costs about a second. A series faster than
 that window keeps the camera warm; a slower one lets it cool between frames — and
-`photos.mission_interval_sec` (300 s) is deliberately slower, so **every frame of a mission is a cold
+`photos.mission_interval_sec` (30 s) is deliberately slower, so **every frame of a mission is a cold
 capture**. Whether Picamera2's auto-exposure has converged by then was the question behind bench
 check V11 — settled on the satellite on 2026-09-01: a cold frame and a warm one came out
 indistinguishable (luma 94.2 against 94.6), and what a cold capture actually costs is latency, 0.97 s
 against 0.21 s. Recorded at the setting in `config/config.yaml`.
+
+#### Live video
+
+Added 2026-12-06: the camera in the dashboard, live, for a satellite on the desk. `live_video` on
+this message is what a page needs to offer it — `permitted` is PAYLOAD's verdict *now* (the profile
+says `live_video: true`, which only `GROUND` does; the state permits the camera; the camera
+answers), `active`/`viewers` say whether anybody is watching.
+
+- **PAYLOAD encodes and serves it**, because PAYLOAD owns the camera and nothing else can open it:
+  MJPEG from the Pi's hardware encoder at `video.size` and `video.fps` (640 × 480, 15 fps), on
+  `127.0.0.1:video.port` only. DASHBOARD passes it through as `/api/video`, so a browser renders it
+  in a plain `<img>` and reaches the camera only where a profile serves the dashboard.
+- **It runs only while watched.** The first viewer starts the encoder, the last one leaving stops it
+  and arms the idle close as a photograph does. Each viewer is cut off after
+  `video.max_session_sec` (300 s), at most `video.max_viewers` (3) watch at once, and a viewer that
+  stops reading without closing — a phone asleep with the tab open — is let go after 10 s of blocked
+  writes. A descent out of `NOMINAL` or a profile switch ends every stream at once.
+- **Nothing is recorded and nothing travels on the bus or the radio.** A `take_photo` while
+  streaming still works: the driver pauses the stream for the still (0.7 s) and resumes it.
+
+Measured on the satellite on 2026-12-06, a full 300 s session: 4497 frames (15 fps), 1.36 Mbit/s,
+the SoC between 47.2 and 48.7 °C throughout against 47.7 °C before it, no throttling
+(`get_throttled=0x0`), the session cut off by the satellite at 300 s and the camera closed 20 s
+later. The encoding is in hardware, so the CPU does not notice it. The Camera Module V2 is a
+video sensor and is built to run continuously; there is no wear mechanism in it to spend.
 
 ### `cubesat/payload/data`
 
@@ -1561,6 +1622,45 @@ profile `EXPO` until 2026-12-04; `GROUND` raises its access point by itself, so 
 read where it is decided. That lives in DHS rather than in the broker's ACL, because `acl.conf`
 cannot see which network is up. DHS also refuses to delete the mission it is recording.
 
+### `cubesat/command/result`
+
+What became of a command, in one sentence, from the service that handled it (contract 1.3.0,
+2026-12-06). Before it, a command's only answer was its side effect, so a command that did nothing
+looked exactly like one still in progress. A console prints it under the line that asked, the way a
+shell prints a program's output.
+
+```json
+{
+  "timestamp": 1765000000.0,
+  "request_id": "ui-3f9a",
+  "command": "set_profile",
+  "service": "obc",
+  "status": "accepted",
+  "message": "asking HOSTD for FLIGHT",
+  "reason_code": null
+}
+```
+
+| `status` | Meaning |
+|---|---|
+| `accepted` | Taken on; the outcome follows from whoever carries it out |
+| `done` | Carried out; `message` says what changed |
+| `refused` | Not attempted: it does not apply here and now. Nothing changed |
+| `failed` | Attempted, and it did not work. Something may be half-way |
+
+- **Two answers for what goes through HOSTD.** `set_profile`, `restart_service` and `reboot` are
+  `accepted` by OBC, then `done` or `failed` by HOSTD once systemd has answered (`reboot`: at the
+  moment the host starts going down). Both carry the same `request_id`.
+- **Every command gets an id.** OBC mints one (`obc-…`) for a command that arrived without, from the
+  radio or a bare `mosquitto_pub`, so its two answers can still be paired. PAYLOAD, COMMS and DHS
+  answer with `request_id: null` in that case.
+- **`reason_code`** is a machine word where one exists: PAYLOAD's `state`, `nospace`, `camera`.
+- **Not retained**: an answer belongs to the console that was waiting for it.
+- The older answers stay as they were: `payload_photo` carries the frame or the refusal,
+  `comms_data` the snapshot, `dhs_status.last_delete` the delete. This topic adds the sentence, it
+  does not replace them.
+- Not on the radio. The radio ack (`re=…`) is COMMS' own, under 240 bytes, and unchanged.
+
 **There is no `poweroff` in this vocabulary, and that is deliberate.** `CRITICAL` is the only thing
 permitted to power the host down, and it decides that from the battery rather than from a button —
 see [`docs/concept.md`](docs/concept.md#the-radio-command-contract) for the reply contract and the
@@ -1578,8 +1678,8 @@ reasoning behind each of these.
 2. HOSTD applies the DEFAULT profile, GROUND — it never restores what was active
    before. It reads /var/lib/cubesat-hostd/last-profile first and publishes what it
    said as `previous`; the file is not overwritten until OBC has settled the boot.
-   GROUND tries the saved Wi-Fi networks for 60 s, and raises the satellite's own
-   access point if none of them answered.
+   GROUND tries each saved Wi-Fi network by name, the whole list twice, and raises
+   the satellite's own access point if none of them would have it.
    Publishes  →  cubesat/host/status  (retained, boot: true)
 
 3. OBC starts, reads the retained host/status, and settles in STANDBY.
@@ -2028,8 +2128,8 @@ Photos of the physical build (full-resolution originals are not kept in the repo
 >   the long path until the script is re-run, which on a trip is a command typed by hand in the one
 >   profile that has no dashboard.
 > - **The dashboard is built elsewhere.** There is no `node` on the satellite and no groundstation
->   checkout: `scripts/deploy-dashboard.sh` builds on a development machine and rsyncs
->   `client/dist/` into `/var/lib/cubesat/dashboard`.
+>   checkout: `scripts/deploy-dashboard.sh` takes a groundstation release's `dashboard-live.tar.gz`
+>   (or builds a local checkout) and rsyncs it into `/var/lib/cubesat/dashboard`.
 
 ### Prerequisites
 
@@ -2242,10 +2342,11 @@ profiles:
     network:
       mode:             client          # client | ap | off
       fallback:         cubesat-ap      # no saved network joined → raise this AP
-      fallback_after_sec: 60            # how long to wait for a saved network
+      fallback_attempts: 2              # rounds through the saved networks before the AP
       advertise_mdns:   true            # answer cubesat.local
     services:           [adcs, payload, dhs, comms]
     dashboard:          true
+    live_video:         true            # camera video in the dashboard; needs dashboard: true
     persistence:        none            # none | mission_db
     downlink:           {lora: true, beacon: false}   # beacon: start transmitting? (default true)
     power:              {governor: ondemand}

@@ -222,7 +222,7 @@ morning.
    somebody forgets to end.
 3. **`FLIGHT` should then**: stop the units the profile does not name, take Wi-Fi down, set the
    `powersave` governor, open a mission, record telemetry and the GNSS track, photograph itself every
-   `photos.mission_interval_sec` (300 s), and beacon (`downlink.beacon` is true there).
+   `photos.mission_interval_sec` (30 s), and beacon (`downlink.beacon` is true there).
 4. **End it on arrival**, again from the phone: `profile ground` (or `reboot`, which lands in the
    same place). DHS closes the mission (`profile_change`, or `shutdown` after a reboot); the
    beacon goes quiet, because
@@ -354,7 +354,7 @@ instead of joining the home network.
 1. `nmcli connection show cubesat-ap` — it is there, `autoconnect` is `no`, `ipv4.addresses` is what
    was asked for.
 2. Apply `GROUND` with no saved network in reach — the home router off, or the satellite somewhere
-   it has never been. After `fallback_after_sec` (60 s) `host_status.network` should read
+   it has never been. After `fallback_attempts` (2) rounds through the saved networks `host_status.network` should read
    `{mode: ap, ssid: cubesat, clients: 0, fallback: true}` — and the SSID is read back off the
    connection rather than echoed from a profile, so a null there means the query failed while the AP
    is genuinely up, which is worth noticing rather than shrugging at.
@@ -528,11 +528,11 @@ and then on battery in `FLIGHT`:
    `boot_settled`.
 
 **`GROUND`'s fallback.** V6 checks the access point itself; what is new here is the decision to fall
-back: a `GROUND` boot with no saved network in reach waits `fallback_after_sec` (60 s), raises
+back: a `GROUND` boot with no saved network in reach tries every saved network by name `fallback_attempts` (2) times at up to 30 s each, raises
 `cubesat-ap`, and reports `fallback: true`, while a boot on the home network never raises it. Worth
-timing on the real radio rather than trusting the number: how long NetworkManager actually takes to
-join a remembered network after the radio comes on, because a home network slower than 60 s to
-answer would send a satellite on its own desk into access-point mode.
+timing on the real radio: how long one `nmcli --wait 30 connection up` takes against a network in
+reach and against one that is not, because a home network slower than 30 s to join would cost a round
+and, twice over, send a satellite on its own desk into access-point mode.
 
 **Why it is not settled.** Both were exercised against fakes only. The walk in
 [W10](#w10-the-walk-to-work-what-to-check-on-the-first-real-trip) depends on both: `profile ground`

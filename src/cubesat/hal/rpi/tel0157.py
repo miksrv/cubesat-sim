@@ -9,8 +9,8 @@ an error, which is why each of the following is pinned by a test. All four are
 recorded in ``docs/hardware-tel0157-gnss.md``.
 
 **The hemisphere bytes are swapped by the firmware.** The latitude block's last
-byte carries the longitude hemisphere and vice versa: at a location in
-California the latitude register held ``'W'`` and the longitude register held
+byte carries the longitude hemisphere and vice versa: at a northern and
+western location the latitude register held ``'W'`` and the longitude register held
 ``'N'``. So the hemisphere is decided by the byte's *content* — whichever of the
 two is ``N``/``S`` belongs to the latitude — never by its position. Code that
 trusts the position throws away a perfectly valid fix.

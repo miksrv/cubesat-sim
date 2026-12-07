@@ -20,7 +20,7 @@ BENCH_ATTITUDE = Attitude(
     calibration=Calibration(sys=3, gyro=3, accel=3, mag=3),
 )
 BENCH_POSITION = Position(
-    lat=37.676896, lon=-121.876561, alt=116.59, speed=0.0, fix=True, satellites=23
+    lat=64.141872, lon=-21.926881, alt=116.59, speed=0.0, fix=True, satellites=23
 )
 
 
@@ -68,8 +68,8 @@ def test_a_tick_publishes_orientation_and_position_in_one_message(adcs):
     assert payload["imu_temp"] == 31.0
     assert payload["accel_g"] == {"x": 0.4477, "y": -0.102, "z": 0.8433}
     assert payload["gyro_dps"] == {"x": -0.125, "y": -0.3125, "z": -0.1875}
-    assert payload["gnss"]["lat"] == 37.676896
-    assert payload["gnss"]["lon"] == -121.876561
+    assert payload["gnss"]["lat"] == 64.141872
+    assert payload["gnss"]["lon"] == -21.926881
     assert payload["gnss"]["satellites"] == 23
     assert payload["timestamp"] > 0
 
@@ -118,7 +118,7 @@ def test_a_dead_imu_does_not_cost_us_the_position(adcs):
     imu.reading = OSError("bus went away")
     service.tick()
     payload = client.last(TOPICS["adcs_status"])
-    assert payload["gnss"]["lat"] == 37.676896
+    assert payload["gnss"]["lat"] == 64.141872
     assert payload["roll"] is None
     assert payload["calib_status"] is None
     assert payload["yaw"] is None

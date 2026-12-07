@@ -27,8 +27,8 @@ Usage = collections.namedtuple("Usage", "total used free")
 #: A GNSS sub-object as it arrives on adcs_status, with the age PAYLOAD stamps
 #: on it — the bench fix from docs/hardware-tel0157-gnss.md.
 BENCH_POSITION = {
-    "lat": 37.676896,
-    "lon": -121.876561,
+    "lat": 64.141872,
+    "lon": -21.926881,
     "alt": 116.59,
     "speed": 0.0,
     "fix": True,
@@ -318,7 +318,7 @@ def test_the_sidecar_records_the_moment_the_photo_belongs_to(controller):
     sidecar = capture.sidecar
     assert sidecar["mission_id"] == 42
     assert sidecar["mission_state"] == "NOMINAL"
-    assert sidecar["position"]["lat"] == 37.676896
+    assert sidecar["position"]["lat"] == 64.141872
     assert sidecar["captured_at"].endswith("Z")
     assert (sidecar["width"], sidecar["height"]) == (3280, 2464)
 

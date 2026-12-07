@@ -6,10 +6,11 @@ from cubesat.hal.interfaces import Gnss
 from cubesat.hal.rpi import tel0157
 from cubesat.hal.rpi.tel0157 import ADDRESS, TEL0157
 
-#: The verified fix from docs/hardware-tel0157-gnss.md, 2026-08-23, antenna on a
-#: balcony: 37.676896, -121.876561 (N / W), 23 satellites, 116.59 m, 0.00 knots.
-BENCH_LAT = (37, 40, 61376)  # degrees, minutes, minute-fraction ×10⁵
-BENCH_LON = (121, 52, 59366)
+#: The fix from docs/hardware-tel0157-gnss.md, 2026-08-23: 23 satellites,
+#: 116.59 m, 0.00 knots. The position is a stand-in that keeps the bench's
+#: hemispheres (N / W), 64.141872, -21.926881; the bench's own is not published.
+FIX_LAT = (64, 8, 51234)  # degrees, minutes, minute-fraction ×10⁵
+FIX_LON = (21, 55, 61287)
 
 #: A southern *and* western position — Santiago de Chile — because that is the
 #: combination the vendor library gets wrong in both coordinates at once.
@@ -36,8 +37,8 @@ def _triplet(value: float) -> list[int]:
 
 def gnss_registers(
     *,
-    lat: tuple[int, int, int] = BENCH_LAT,
-    lon: tuple[int, int, int] = BENCH_LON,
+    lat: tuple[int, int, int] = FIX_LAT,
+    lon: tuple[int, int, int] = FIX_LON,
     lat_hemisphere: str = "N",
     lon_hemisphere: str = "W",
     satellites: int = 23,
@@ -131,8 +132,8 @@ def test_the_bench_fix_decodes_to_the_bench_coordinates(gnss):
     device, _ = gnss
     position = device.read()
     assert position.fix is True
-    assert position.lat == 37.676896
-    assert position.lon == -121.876561
+    assert position.lat == 64.141872
+    assert position.lon == -21.926881
     assert position.satellites == 23
     assert position.alt == 116.59
     assert position.speed == 0.0  # 0.00 knots at rest, and 0 m/s either way
@@ -155,7 +156,7 @@ def test_a_firmware_that_stopped_swapping_them_would_still_decode(gnss):
     bus.registers[tel0157.REG_LATITUDE + 5] = ord("N")
     bus.registers[tel0157.REG_LONGITUDE + 5] = ord("W")
     position = device.read()
-    assert (position.lat, position.lon) == (37.676896, -121.876561)
+    assert (position.lat, position.lon) == (64.141872, -21.926881)
 
 
 def test_a_southern_and_western_position_is_signed_negative():
@@ -214,7 +215,7 @@ def test_a_lost_signal_returns_the_last_known_fix_rather_than_nothing(gnss):
     bus.registers = dict(NO_FIX_REGISTERS)
     position = device.read()
     assert position.fix is False
-    assert position.lat == 37.676896
+    assert position.lat == 64.141872
 
 
 def test_the_satellite_count_stays_fresh_while_acquiring(gnss):
@@ -235,7 +236,7 @@ def test_a_bus_failure_is_reported_as_a_stale_fix_not_raised(gnss, caplog):
     with caplog.at_level("WARNING"):
         position = device.read()
     assert position.fix is False
-    assert position.lat == 37.676896
+    assert position.lat == 64.141872
     assert "last known fix" in caplog.text
 
 

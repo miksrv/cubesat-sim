@@ -148,8 +148,8 @@ def test_the_bench_registers_arrive_on_mqtt_as_the_documented_payload(service_fa
     assert payload["pitch"] == -27.1875
     assert payload["imu_temp"] == 31.0
     assert payload["gnss"] == {
-        "lat": 37.676896,
-        "lon": -121.876561,
+        "lat": 64.141872,
+        "lon": -21.926881,
         "alt": 116.59,
         "speed": 0.0,
         "fix": True,

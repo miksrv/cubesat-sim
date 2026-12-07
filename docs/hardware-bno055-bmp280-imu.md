@@ -152,7 +152,7 @@ Two magnitudes were measured during bring-up:
 
 **Neither number supports a conclusion about the frame.** Three variables changed at once — the location, the nearby emitters and the calibration state — so the difference cannot be attributed to the assembly. In particular, an uncalibrated magnetometer carries an arbitrary hard-iron offset, which makes its magnitude meaningless until `CALIB_STAT` mag reaches 3.
 
-For reference, the Earth's total field in northern California is roughly 48 µT. Both readings deviate from it, which is the expected outcome of an uncalibrated sensor sitting near powered electronics.
+For reference, the Earth's total field at the bench site is roughly 48 µT. Both readings deviate from it, which is the expected outcome of an uncalibrated sensor sitting near powered electronics.
 
 What follows for ADCS:
 

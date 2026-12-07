@@ -587,7 +587,7 @@ def test_the_overlay_is_echoed_in_the_response_rather_than_drawn_on_the_photo(pa
     )
     overlay = photo_messages(client)[-1]["overlay"]
     assert overlay["mission_state"] == "NOMINAL"
-    assert overlay["position"]["lat"] == 37.676896
+    assert overlay["position"]["lat"] == 64.141872
     assert overlay["captured_at"].endswith("Z")
 
 

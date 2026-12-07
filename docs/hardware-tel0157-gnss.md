@@ -4,7 +4,7 @@ Satellite positioning for **ADCS**. It replaced `src/common/gps_a9g.py` (A9G, NM
 
 The module does the GNSS work itself — acquisition, tracking, NMEA parsing — and exposes the result as plain I2C registers. The host reads decimal degrees, satellite count, altitude, speed and course without touching NMEA at all, so `pynmea2` is no longer needed. Raw NMEA remains available on request, which is the only way to inspect satellites in view before a fix exists.
 
-> **Status:** bench-verified on 2026-08-23. Cold start indoors reached time-only; moved to a balcony it acquired a 3D fix with 23 satellites in the solution and HDOP 0.6. The driver is `src/cubesat/hal/rpi/tel0157.py`; the bench script lives on the Pi at `~/test/tel0157_gnss_read.py`. On 2026-08-31 the driver was exercised by hand on the assembled satellite — bring-up write, then `read()` returning a 3D fix with 15 satellites at 37.676955, −121.876546, within metres of the August bench position — and on 2026-09-01 it ran inside `ADCS` in `DEMO` for the first time.
+> **Status:** bench-verified on 2026-08-23. Cold start indoors reached time-only; moved to a balcony it acquired a 3D fix with 23 satellites in the solution and HDOP 0.6. The driver is `src/cubesat/hal/rpi/tel0157.py`; the bench script lives on the Pi at `~/test/tel0157_gnss_read.py`. On 2026-08-31 the driver was exercised by hand on the assembled satellite — bring-up write, then `read()` returning a 3D fix with 15 satellites within metres of the August bench position — and on 2026-09-01 it ran inside `ADCS` in `DEMO` for the first time.
 >
 > **What no session so far has produced is a fix taken while moving**, and two constants wait on exactly that: the knots → m/s factor (V2 — at rest the bench read 0.00 knots, and zero converts to zero whatever the factor is) and the altitude triplet's high byte (V3 — 116.59 m fits in one byte). Both would publish plausible wrong numbers rather than fail, which is why they are bench checks and not test cases.
 
@@ -88,7 +88,7 @@ Two things still to know:
 
 These matter more than the register map — every one of them produces plausible-looking wrong data rather than an error.
 
-**The hemisphere bytes are swapped by the firmware.** The latitude block's last byte carries the *longitude* hemisphere and vice versa: at a location in California the latitude register held `'W'` (0x57) and the longitude register held `'N'` (0x4E). Determine the hemisphere from the byte's *content* — whichever of the two is `N`/`S` belongs to the latitude — rather than from its position. Code that trusts the position will decide a perfectly valid fix is invalid.
+**The hemisphere bytes are swapped by the firmware.** The latitude block's last byte carries the *longitude* hemisphere and vice versa: at a northern-hemisphere, western-hemisphere location the latitude register held `'W'` (0x57) and the longitude register held `'N'` (0x4E). Determine the hemisphere from the byte's *content* — whichever of the two is `N`/`S` belongs to the latitude — rather than from its position. Code that trusts the position will decide a perfectly valid fix is invalid.
 
 **The vendor library never applies the sign.** `DFRobot_GNSS.get_lat()` returns an unsigned magnitude and reports the hemisphere in a separate field, so a southern latitude or western longitude comes out looking northern and eastern. Combined with the swap above, this is why the bug has gone unnoticed upstream.
 
@@ -122,7 +122,7 @@ These matter more than the register map — every one of them produces plausible
 ~/test/venv/bin/python ~/test/tel0157_gnss_read.py --rgb off
 ```
 
-Verified output with a fix, 2026-08-23, antenna on a balcony:
+Verified output with a fix, 2026-08-23, antenna on a balcony. The position here and in the NMEA below is a stand-in (a point in Reykjavík, still north and west, so the hemisphere quirk reads the same); the bench's own coordinates are not published:
 
 ```
 TEL0157 at 0x20, ID 0x20
@@ -130,7 +130,7 @@ TEL0157 at 0x20, ID 0x20
   power             on
   UTC from module   2026-08-23 20:24:00
   satellites used   23
-  position          37.676896, -121.876561  (N / W)
+  position          64.141872, -21.926881  (N / W)
   altitude          116.59 m
   speed / course    0.00 knots / 210.87 deg
 ```
@@ -138,8 +138,8 @@ TEL0157 at 0x20, ID 0x20
 The corresponding NMEA, which is what to look at when there is no fix:
 
 ```
-$GNGGA,202200.000,3740.61346,N,12152.59287,W,1,20,0.6,116.3,M,-31.9,M,,*77
-$GNRMC,202202.000,A,3740.61344,N,12152.59291,W,0.00,210.88,230826,,,A,V*11
+$GNGGA,202200.000,6408.51234,N,02155.61287,W,1,20,0.6,116.3,M,-31.9,M,,*77
+$GNRMC,202202.000,A,6408.51232,N,02155.61291,W,0.00,210.88,230826,,,A,V*15
 $GPTXT,01,01,01,ANTENNA OK*35
 ```
 

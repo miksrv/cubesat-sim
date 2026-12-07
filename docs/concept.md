@@ -1,6 +1,7 @@
 # Operating Concept — Platform Profiles and Mission States
 
-**Status:** design document, drafted 2026-08-24. Nothing here is implemented yet.
+**Status:** design document, drafted 2026-08-24 and implemented since. Revised 2026-12-04, when
+the six platform profiles became three — see [Platform profiles](#platform-profiles).
 **Supersedes:** `ROADMAP.md` items O1/O2 (the "standalone Pi mode-orchestrator in a separate repo" sketch).
 
 This document defines *how the satellite is operated* — as opposed to `docs/architecture.md`,
@@ -38,9 +39,9 @@ have, who decides which one is active, and who is allowed to touch the host to m
 ## The problem
 
 The hardware is finished and validated (see the [I2C Address Map](../README.md#i2c-address-map)
-and the `docs/hardware-*.md` files). What is missing is an operating concept: the unit is used
-in four quite different situations, and each one wants a *different Raspberry Pi*, not just a
-different satellite state.
+and the `docs/hardware-*.md` files). What was missing when this was drafted is an operating
+concept: the unit was used in four quite different situations, and each one wanted a *different
+Raspberry Pi*, not just a different satellite state.
 
 | Situation | What the Pi should be doing |
 |---|---|
@@ -55,6 +56,12 @@ carried commented-out stubs of exactly this idea (`publish_control("telegram/sto
 `adcs/reduce_frequency`) — this document is what those stubs were reaching for, and `HOSTD` plus
 `config/profiles.yaml` are what they became.
 
+Two of those four differences have since gone away (2026-12-04). The Pi no longer hosts anything
+but the satellite, so the first row has nothing left to describe; and whether a demonstration is on
+the home network or on the satellite's own access point is something the satellite can find out by
+itself. What is left is two situations — **somebody is looking at it, or nobody is** — and the
+profiles below are shaped around that.
+
 ---
 
 ## Two orthogonal axes
@@ -66,9 +73,10 @@ carried commented-out stubs of exactly this idea (`publish_control("telegram/sto
 
 The profile defines the **envelope of what is permitted**; the state defines the **activity
 level inside that envelope**. This is why they must not be merged into one flat machine:
-`LOW_POWER` inside `EXPO` means "stretch the poll intervals, throttle the radio, but keep the
-AP and the dashboard alive because people are looking at it"; `LOW_POWER` inside `FLIGHT` means
-the same throttling with no AP to keep, because there never was one.
+`LOW_POWER` inside `GROUND` means "stretch the poll intervals, throttle the radio, but keep the
+network — the access point included — and the dashboard alive because people are looking at it";
+`LOW_POWER` inside `FLIGHT` means the same throttling with no network to keep, because there never
+was one.
 
 A profile change is an *external* event to the state machine. A state change never alters the
 profile — with exactly one exception, spelled out in [Safety and recovery](#safety-and-recovery):
@@ -78,31 +86,63 @@ profile — with exactly one exception, spelled out in [Safety and recovery](#sa
 
 ## Platform profiles
 
-| Profile | Use case | Wi-Fi | External units | CubeSat services | Dashboard | Persistence | Downlink |
-|---|---|---|---|---|---|---|---|
-| `HOSTED` | Default. On the desk, mains powered, satellite idle | client (home) | **running** | OBC + EPS + COMMS (listening) | — | — | LoRa (RX only) |
-| `DEMO` | Showing the satellite off at home | client (home) | running | all | ✅ `cubesat.local` | — (RAM only) | LoRa, beacon off |
-| `EXPO` | Science fair, school, library, office; usually on battery | **own AP** | stopped | all | ✅ `cubesat.local` | — (RAM only) | LoRa, beacon off |
-| `FLIGHT` | On the move: a trip, the walk to work | **off** | stopped | all | — | ✅ + GNSS track + photos | LoRa only |
-| `DIAG` | `FLIGHT` rehearsed on the desk | client (home) | stopped | all | ✅ | separate DB file | LoRa |
-| `MAINTENANCE` | `apt upgrade`, `git pull`, reflashing the Heltec | client (home) | stopped | **none** | — | — | none |
+| Profile | Use case | Wi-Fi | Mission services | Dashboard | Persistence | Downlink |
+|---|---|---|---|---|---|---|
+| `GROUND` | Default; every boot lands here. Somebody is looking: the desk, a school, a fair, the office | saved network, else **own AP** after 60 s | all | ✅ | — (RAM only) | LoRa, **beacon off** |
+| `FLIGHT` | Nobody is looking: a trip, the walk to work | **off** | all | — | ✅ + GNSS track + photos | LoRa, beacon on |
+| `MAINTENANCE` | `apt upgrade`, `git pull`, reflashing the Heltec | as `GROUND` | **none** | — | — | none |
 
-`DIAG` and `MAINTENANCE` are additions to the four original use cases, and both close a real gap.
 `MAINTENANCE` is the profile in which it is safe to update the OS without a handful of services
-writing to the SD card underneath you.
+writing to the SD card underneath you, and the one profile where COMMS does not run: reflashing the
+Heltec needs `/dev/serial0` free. Its network block is `GROUND`'s, word for word, and that is
+load-bearing — HOSTD leaves the radio alone when the network spec has not changed, so entering
+`MAINTENANCE` from a `GROUND` that fell back to its access point keeps the access point, and the
+laptop on it, up.
+
+**`GROUND` joins a saved network, or becomes one.** HOSTD brings the Wi-Fi up as a client and waits
+up to `fallback_after_sec` (60 s) for NetworkManager to join any network it remembers. If none
+answers — the satellite was switched on somewhere new — it raises its own access point, the
+NetworkManager connection named by `network.fallback` (`cubesat-ap`, created once by
+`scripts/install.sh`), and `host_status.network.fallback` says that is why the mode is `ap`. The
+choice is made once per apply and never revisited: one Wi-Fi radio cannot look for the home network
+while it is an access point without knocking the phones off it, and a home router that reboots must
+not be able to turn a satellite on the LAN into an access point somebody then has to go and find.
+Re-applying the profile, or a reboot, is the retry.
+
+### Six became three (2026-12-04)
+
+Until 2026-12-04 there were six profiles: `HOSTED` (the desk, satellite idle, the Pi's other
+services running), `DEMO` (the desk, satellite on show), `EXPO` (an access point in a hall),
+`FLIGHT`, `DIAG` (`FLIGHT` rehearsed into a separate database) and `MAINTENANCE`. Three of them
+answered questions that stopped being asked:
+
+- **`HOSTED` was named after hosting** — a star map and a few Telegram bots that shared the Pi, and
+  an `external_units` registry through which profiles started and stopped them. The Pi hosts nothing
+  but the satellite now, the registry is gone, and a satellite that sits idle on a desk with its
+  mission services down was a profile kept for the sake of the neighbours.
+- **`DEMO` and `EXPO` differed only in which way the Wi-Fi went**, and a human had to know in
+  advance which kind of room they were walking into. `GROUND` decides that by itself: a known
+  network if there is one, its own access point if not. The cost is a minute's wait in a room with
+  no known network, and it buys the end of "I applied the wrong one".
+- **`DIAG` is replaced by a short `FLIGHT`.** Its story is told below, because it changed shape
+  twice before it went.
 
 `DIAG` was originally "every sensor at full rate, verbose logs, an I2C self-test report, none of it
 polluting the mission database" — the hardware bring-up profile. **Redefined 2026-09-01**, because
 that job turned out to belong elsewhere and a different one had no home. The sweep and the self-test
 are what `DEPLOY` already does on every ascent, in every profile, and the full-rate polling was
 `cadence_scale: 0.2` — ADCS at 10 Hz on a bus clamped to 10 kHz, which was a standing question
-rather than a feature. What had no home is the question *"will the trip I am about to take actually
+rather than a feature. What had no home was the question *"will the trip I am about to take actually
 be recorded?"*: `FLIGHT` takes Wi-Fi down, so the profile whose recording matters most is the one
-whose recording cannot be watched. `DIAG` is now `FLIGHT` with the network and the dashboard kept —
-same cadences, same radio, same automatic photography, the same code through the same migrations —
-writing to `diag.db` so a rehearsal never lands in the archive of real trips. That last point is why
-a separate database file was the right mechanism all along, and the only field of the profile that
-did not change.
+whose recording cannot be watched. `DIAG` became `FLIGHT` with the network and the dashboard kept,
+writing to `diag.db` so a rehearsal never landed in the archive of real trips.
+
+**Retired 2026-12-04**, because by then the archive could answer the question better. A short
+`FLIGHT` on the desk exercises the real recording path rather than a copy of it in a second file; the
+archive shows the result once the satellite is back in `GROUND`, and the archive's delete tidies the
+rehearsal away. A second database had also cost a second photo root and a mapping between them
+(see [Identity and labels](#identity-and-labels)), all to keep apart two things a delete button
+keeps apart anyway.
 
 ### A note on naming
 
@@ -123,7 +163,7 @@ later taken away again.
 | State | Meaning | Change |
 |---|---|---|
 | `BOOT` | Power-on self-test | unchanged |
-| `STANDBY` | **new** — bus alive, mission not active. The state OBC sits in under `HOSTED` and `MAINTENANCE` | added |
+| `STANDBY` | **new** — bus alive, mission not active. The state OBC sits in under `MAINTENANCE`, and briefly before every `DEPLOY` | added |
 | `DEPLOY` | Bring-up of the subsystems | **given real work** — see below |
 | `NOMINAL` | Healthy, subsystems polled at nominal cadence | unchanged; where an active profile lives |
 | ~~`SCIENCE`~~ | ~~Payload actively collecting~~ | **removed 2026-09-02** — see below |
@@ -132,7 +172,7 @@ later taken away again.
 | `CRITICAL` | **new** — pack < 3.45 V ≈ 10 %: graceful `poweroff` | added |
 
 New lifecycle: `BOOT → STANDBY`, and `STANDBY → DEPLOY → NOMINAL` on entering an active
-profile (`DEMO`/`EXPO`/`FLIGHT`/`DIAG`). Leaving an active profile returns to `STANDBY`.
+profile (`GROUND`/`FLIGHT`). Leaving an active profile returns to `STANDBY`.
 This makes the profile change the trigger for `DEPLOY`, which finally gives that state
 something to do:
 
@@ -143,7 +183,7 @@ something to do:
   OBC probing devices it does not own — ADCS owns the IMU and GNSS, PAYLOAD the environmental
   sensor and camera, COMMS the radio, and two readers on one 10 kHz bus is the contention the
   bus lock exists to prevent
-- wait for a GNSS fix **best-effort only**: `DEMO` and `EXPO` run indoors where no fix will ever
+- wait for a GNSS fix **best-effort only**: `GROUND` runs indoors where no fix will ever
   arrive, so failing on it would send every indoor demonstration to `SAFE`. Log it and move on
 - publish the result; on a real failure go to `SAFE` rather than pretending `NOMINAL`
 
@@ -170,9 +210,9 @@ the satellite's own decision from its own telemetry, not an operator's verb. If 
 observation" mode is ever genuinely wanted, it needs to arrive with its own numbers rather than as
 a state that shares `NOMINAL`'s.
 
-`CRITICAL` is not a nicety: in `EXPO` and `FLIGHT` the unit runs off the X728 UPS, and a Pi
-that browns out mid-write risks the SD card. Under 3.45 V OBC must stop the services, flush the
-database and call `poweroff`; the X728 brings the Pi back up by itself when mains returns. What
+`CRITICAL` is not a nicety: in `FLIGHT`, and in `GROUND` wherever there is no socket, the unit runs
+off the X728 UPS, and a Pi that browns out mid-write risks the SD card. Under 3.45 V OBC must stop
+the services, flush the database and call `poweroff`; the X728 brings the Pi back up by itself when mains returns. What
 that threshold is really buying is the 450 mV between it and the X728's own 3.0 V cutoff — over two
 hours at the discharge measured on the hardware, against a flush and a shutdown that take seconds.
 
@@ -224,16 +264,15 @@ it outright, no matter what the state wants.
 
 | | `STANDBY` | `NOMINAL` | `LOW_POWER` | `SAFE` | `CRITICAL` |
 |---|---|---|---|---|---|
-| `HOSTED` | idle, EPS watch | — | — | log + alert | poweroff |
-| `DEMO` | — | poll + stream + camera | throttled, dashboard kept | sensors only | poweroff |
-| `EXPO` | — | poll + stream + camera | throttled, AP + dashboard kept | sensors only, AP kept | poweroff |
+| `GROUND` | — | poll + stream + camera | throttled, network (AP included) + dashboard kept | sensors only, network kept, still listening | poweroff |
 | `FLIGHT` | — | poll + log + track, a frame every 5 min | throttled, radio duty-cycled | log only, still listening, beacon every 10 min | poweroff |
-| `DIAG` | — | as `FLIGHT`, separate DB | *not applicable* (mains) | report and stop | poweroff |
 | `MAINTENANCE` | services down | — | — | — | poweroff |
 
-The important reading: `LOW_POWER` and `SAFE` do **not** tear down the AP or the dashboard in
-`EXPO`. Losing the display in front of an audience because the battery hit 39 % would be the
-wrong behaviour, and the AP costs far less than the sensors it is throttling.
+The important reading: `LOW_POWER` and `SAFE` do **not** tear down the network or the dashboard in
+`GROUND`, whether it joined a home network or raised its own access point. Losing the display in
+front of an audience because the battery crossed a threshold would be the wrong behaviour, and the
+AP costs far less than the sensors it is throttling. (Until 2026-12-04 this was the `EXPO` row; the
+desk profile `HOSTED` had a `STANDBY` row of its own, which went with it — every boot now deploys.)
 
 **Nor does `SAFE` silence the radio** — the descent slows transmission down and never turns
 receiving off. COMMS keeps waking every 60 s to poll the inbox and beacons every 600 s
@@ -272,8 +311,10 @@ ground ─────────────────────► OBC �
 Two invariants that must be enforced in code, not by convention:
 
 1. `hostd` must never stop `cubesat@obc` or `mosquitto` — that is the branch it is sitting on —
-   nor `NetworkManager`, which is how every network mode is applied and therefore the way back.
-   Both are outside the set of units any profile may touch.
+   nor `NetworkManager`, which is how every network mode is applied and therefore the way back,
+   nor `ssh`/`sshd`: `FLIGHT` removes SSH by taking the Wi-Fi down, never by stopping the daemon,
+   so whatever brings the radio back finds it already listening. All of them are outside the set of
+   units any profile may touch.
 2. OBC must never stop `hostd`, for the same reason in the other direction.
 
 ### MQTT contract
@@ -288,11 +329,11 @@ Two new topics, one new command. Everything else reuses the existing surface.
 New ground command on the existing `cubesat/command`, handled by OBC:
 
 ```json
-{"command": "set_profile", "params": {"profile": "EXPO"}, "request_id": "req_010"}
+{"command": "set_profile", "params": {"profile": "FLIGHT"}, "request_id": "req_010"}
 ```
 
 Because COMMS canonicalises what it receives over LoRa onto `cubesat/command`, `set_profile`
-arrives over the radio for free — `profile expo` is what a person types — and that is what makes
+arrives over the radio for free — `profile ground` is what a person types — and that is what makes
 `FLIGHT` recoverable at all (see [Safety and recovery](#safety-and-recovery)). Over the radio it
 carries the profile alone: see the amendment of 2026-09-03 under
 [The radio command contract](#the-radio-command-contract) for what the compact spelling cannot say.
@@ -300,9 +341,11 @@ carries the profile alone: see the amendment of 2026-09-03 under
 OBC → hostd:
 
 ```json
-{"action": "apply_profile", "profile": "EXPO", "request_id": "req_010"}
+{"action": "apply_profile", "profile": "FLIGHT", "request_id": "req_010"}
 {"action": "set_governor", "params": {"governor": "powersave"}}
 {"action": "poweroff", "params": {"reason": "battery_critical"}}
+{"action": "reboot", "params": {"reason": "ground command"}, "request_id": "req_011"}
+{"action": "boot_settled"}
 ```
 
 hostd → everyone, retained, so a late subscriber knows the truth immediately:
@@ -310,14 +353,18 @@ hostd → everyone, retained, so a late subscriber knows the truth immediately:
 ```json
 {
   "timestamp": 1741863600.0,
-  "profile": "EXPO",
-  "profile_requested": "EXPO",
-  "network": {"mode": "ap", "ssid": "cubesat", "clients": 2},
-  "units": {"cubesat@adcs.service": "active", "telegram-bot.service": "inactive"},
+  "profile": "GROUND",
+  "profile_requested": "GROUND",
+  "network": {"mode": "ap", "ssid": "cubesat", "clients": 2, "fallback": true},
+  "units": {"cubesat@adcs.service": "active", "cubesat-dashboard.service": "active"},
   "governor": "ondemand",
   "errors": []
 }
 ```
+
+`network.fallback` is true when the mode is `ap` because `GROUND` found no saved network, rather
+than because a profile asked for an access point — the difference between "this room has no network
+I know" and "something is wrong with the home router" is worth one field.
 
 `profile` versus `profile_requested` is not redundancy: a profile can be *partially* applied
 (the AP failed to come up, a unit refused to start). Reporting the achieved state separately
@@ -330,13 +377,13 @@ read only `status` keep working unchanged.
 
 Both entry points end at the same MQTT command, so there is exactly one code path:
 
-- **`cubesat profile expo`** — a thin CLI in this repo that publishes `set_profile` and waits
+- **`cubesat profile flight`** — a thin CLI in this repo that publishes `set_profile` and waits
   for the matching `cubesat/host/status`. No root needed; it only talks to the broker. It also
   reads: `cubesat status` (state, power, radio, recorder, host metrics) and `cubesat mission list`,
   which is the one command that reads the card rather than the bus — the dashboard is absent in
   `FLIGHT`, and a fallen-over broker is exactly when the last trip is the thing being investigated.
-- **`set_profile` over MQTT** — which is how the Telegram bot, the dashboard, the ground
-  station and the LoRa uplink all do it.
+- **`set_profile` over MQTT** — which is how the dashboard, the ground station and the LoRa
+  uplink all do it.
 
 A physical GPIO switch is deliberately *not* in the design — it was sketched in an earlier roadmap
 and is not tracked as work. It stays noted as a future option, mainly as a recovery path — see
@@ -349,7 +396,7 @@ ack was the last outstanding piece and landed on 2026-09-03, with the amendment 
 of its promised fields it actually carries and why.*
 
 The uplink already works: a command over LoRa lands on `cubesat/command` exactly as one over MQTT
-does, and 55 bytes of `{"command":"set_profile","params":{"profile":"HOSTED"}}` fit inside a
+does, and 55 bytes of `{"command":"set_profile","params":{"profile":"GROUND"}}` fit inside a
 240-byte Meshtastic message with room to spare. What is designed here is everything around it: how a
 person in a field, with a phone and no ground station, addresses the satellite comfortably and gets
 an answer. *(That JSON is no longer what goes over the air — see the amendment below. It is quoted
@@ -377,9 +424,9 @@ existed only to guard a path nobody was asked to use. Every command still works 
 MQTT, which is where the dashboard, the CLI and any other broker client publish the JSON above; what
 narrowed is the air.
 
-The reason this was written down in the first place survives it whole: `profile hosted`, `safe`,
-`recover` and `restart <svc>` are all compact verbs, so a satellite in `FLIGHT` with Wi-Fi down and
-no SSH is still reachable from a phone. Two things do go. `set_profile` over the radio carries the
+The reason this was written down in the first place survives it whole: `profile ground`, `reboot`,
+`safe`, `recover` and `restart <svc>` are all compact verbs, so a satellite in `FLIGHT` with Wi-Fi
+down and no SSH is still reachable from a phone. Two things do go. `set_profile` over the radio carries the
 profile and nothing else — `ttl_minutes` and `mission_label` have no room in a one-argument verb, so
 the TTL is the profile's own and an unlabelled mission is named after the minute it started, which
 is what a walk-to-work `profile flight` was always going to do anyway. And `delete_mission`, the one
@@ -494,8 +541,8 @@ because a subsystem hung is unrecoverable over the radio today — re-applying t
 not restart a unit that is still active. OBC relays the name without checking it and HOSTD
 refuses what it does not recognise: which services exist and which units may be touched are one
 answer each, on the privileged side, and a second copy in OBC would be a second thing to keep in
-step. HOSTD's allowlist and denied set (`obc`, `hostd`, `mosquitto`, `NetworkManager`) already
-bound what a radio command can reach.
+step. HOSTD's allowlist and denied set (`obc`, `hostd`, `mosquitto`, `NetworkManager`, `ssh`)
+already bound what a radio command can reach.
 
 What OBC does contribute is the one thing only it knows: that the departure about to arrive was
 asked for. The restarted service says goodbye on its way out, and the health monitor is built to
@@ -508,7 +555,26 @@ a fault.
 
 **There is deliberately no `poweroff`.** `CRITICAL` is the only owner of host power, and a kill
 switch on the radio channel points at a satellite its sender by definition cannot reach.
-Recovery from a stuck profile is what the TTL and the power cycle are for.
+Recovery from a stuck profile is what the TTL, the power cycle and `reboot` are for.
+
+**`reboot` is the power cycle done from a phone** (added 2026-12-04), and it is not the kill switch
+above in a different coat: a `poweroff` ends somewhere nobody can reach, while a reboot ends in
+`GROUND`, on a known network or the satellite's own access point, with SSH listening — the most
+reachable state the satellite has. It carries no fence of its own, and that is chosen: whoever can
+send it can already send `profile flight`, which takes the Wi-Fi away for ten hours, and of the two
+the reboot is the gentler. A mission open at the time needs nothing special either — systemd stops
+DHS on the way down and the mission closes as `shutdown`. Three details carry it:
+
+- **The answer goes out first.** OBC acknowledges at once and relays `reboot` to HOSTD 15 s later,
+  so the reply is on the air before the radio goes down. A reboot that took its own answer with it
+  would leave the sender exactly as uncertain as the `!` contract exists to prevent.
+- **HOSTD writes the reason before it acts.** `ended_by: "reboot"` goes into `last-profile`, then
+  `systemctl reboot`. Without it a `FLIGHT` with no mains passes every resume fence and comes back
+  as the `FLIGHT` the reboot was sent to end; with it, the resume is refused with reason `reboot`
+  (the sixth condition in `obc/resume.py`).
+- **It goes through OBC like every other command**, because restarting the host is root's to do and
+  deciding when is OBC's. There is still no `poweroff` on the wire, and `reboot` does not widen
+  `CRITICAL`'s monopoly on taking the power away.
 
 **No `request_id` over the radio.** The JSON form keeps carrying one over MQTT exactly as today,
 but the radio ack does not echo it: `re=` plus a fresh `t=` answers
@@ -520,39 +586,35 @@ Profiles are data, not code — a new `config/profiles.yaml`, so that adding a p
 mean editing OBC:
 
 ```yaml
+default_profile: GROUND                  # applied on every boot — never restored
+
 profiles:
-  EXPO:
+  GROUND:
     mission:            active          # active | standby | none
     network:
-      mode:             ap              # client | ap | off
-      ssid:             cubesat
-      hostname_service: true            # advertise cubesat.local over mDNS
-    external_units:     stop            # start | stop | [unit.service, ...]
-    cubesat_services:   [obc, eps, adcs, payload, comms]
+      mode:             client          # client | ap | off
+      fallback:         cubesat-ap      # no saved network joined → raise this AP
+      fallback_after_sec: 60
+      advertise_mdns:   true            # answer cubesat.local
+    services:           [adcs, payload, dhs, comms]
     dashboard:          true
-    persistence:        mission_db      # none | mission_db | diag_db
-    downlink:           {lora: true}
-    power:              {governor: ondemand}
-
-external_units:                          # the registry of things this repo does not own
-  - unit: telegram-bot.service
-    requires_internet: true
-  - unit: starmap.service
-    requires_internet: true
+    persistence:        none            # none | mission_db
+    downlink:           {lora: true, beacon: false}
+    power:              {governor: ondemand, cadence_scale: 1.0}
+    ttl_minutes:        null            # null = never expires
 ```
 
-The `external_units` registry is the single place where "the services that are not part of the
-satellite" are named. `hostd` may start and stop only units listed there, plus the `cubesat@*`
-mission instances and the dashboard — an explicit allowlist, so a typo in a profile cannot take
-down `sshd`.
+`hostd` may start and stop only the `cubesat@*` mission instances and the dashboard on a profile's
+behalf — an explicit allowlist, so a typo in a profile cannot take down `sshd`. `fallback` is valid
+only on a `client` network and names a NetworkManager connection rather than describing one: the
+SSID, key and address live in that connection, created once by `scripts/install.sh` from the
+environment, so no secret is ever in YAML.
 
-A profile then says which of them it wants: `start`, `stop`, or a list naming exactly those units.
-The all-or-nothing verbs were enough while the registry held two entries that always travelled
-together, and stopped being enough as soon as it did not — one unrelated service belongs on the
-desk, another only during a demonstration. The list is validated against the registry at load, so
-a mistyped unit fails loudly instead of quietly never starting. Both shorthands are resolved by the
-loader, which is what keeps the rule "no policy in HOSTD" true here: the privileged process
-receives a set of unit names and has no verb left to interpret.
+**There is no `external_units` registry any more** (removed 2026-12-04). It was the one place the
+services that were not part of the satellite — a star map, a few Telegram bots — were named, and
+profiles said which of them to run. The Pi hosts nothing but the satellite now, so the registry
+went with them; a profiles file that still names it is refused at load rather than half-honoured,
+because a key that is silently ignored reads to its author as a key that works.
 
 The allowlist is also the inventory: everything root can `systemctl` is listed in it, including
 `avahi-daemon`, which is `hostd`'s own lever for `cubesat.local` and which no profile may name.
@@ -562,7 +624,7 @@ mDNS daemon it is about to need.
 
 ### The profile is deliberately NOT persisted
 
-**Every boot starts in the default profile, `HOSTED`.** A profile is a statement about the
+**Every boot starts in the default profile, `GROUND`.** A profile is a statement about the
 current situation, and a boot means the situation is no longer known.
 
 The decisive case is the ordinary one: the satellite is carried on a trip in `FLIGHT`, the
@@ -572,29 +634,39 @@ sitting on mains next to its operator. The default profile is the only safe assu
 unattended gap.
 
 This also turns a power cycle into a **recovery path**: whatever profile the satellite is stuck
-in, pulling power and putting it back brings it up on the home network with SSH reachable. That
-is a stronger safety net than any of the three layers below, and it costs nothing.
+in, pulling power and putting it back brings it up in `GROUND` — on the home network, or on its own
+access point where there is none — with SSH reachable. That is a stronger safety net than any of the
+layers below, and it costs nothing. Since 2026-12-04 it can also be done from a phone: `reboot` over
+the radio is the same power cycle, and it is written down as one so that it cannot resume the run it
+was sent to end (see [The radio command contract](#the-radio-command-contract)).
 
-`hostd` still records the last applied profile to `/var/lib/cubesat/last-profile`, and publishes
-what it said on `host_status` as `previous`. The file answers **what**, never **whether**: it is
-reported by `cubesat status`, logged at boot, and read by exactly one rule, which only consults it
-*after* a measurement has already decided the satellite is not on a desk.
+`hostd` still records the last applied profile to `/var/lib/cubesat-hostd/last-profile`, and
+publishes what it said on `host_status` as `previous`. The file answers **what**, never **whether**:
+it is reported by `cubesat status`, logged at boot, and read by exactly one rule, which only
+consults it *after* a measurement has already decided the satellite is not on a desk. Two details
+keep it honest as evidence. The boot-time default is **not** written into it on arrival: HOSTD
+waits until OBC has weighed the boot and said `boot_settled`, so a second reset in quick succession
+still finds the record of the interrupted run rather than a `GROUND` written over it seconds
+earlier. And it lives in a root-only directory (`/var/lib/cubesat-hostd/`, with the control socket
+and `current-profile` under `/run/cubesat-hostd/`), written atomically and with `O_NOFOLLOW`: the
+shared trees are group-writable by `cubesat`, so a file root opened there by name was one any
+unprivileged service could first have replaced with a symlink.
 
 That rule is the cost of this section, paid: an unexpected reset mid-trip — a brownout, a watchdog
-bite, the jolt of a landing — used to drop the satellite out of `FLIGHT` into `HOSTED`, where it
-stops recording and starts hunting for a home network 5 km away, and the trip's data ended there
-silently. Since 2026-09-03 `FLIGHT` resumes itself when there is no mains at boot, under four
-fences, and says so on the radio either way — `src/cubesat/obc/resume.py`, with the reasoning under
-[Open questions](#open-questions) and the field reference in
-[the README](../README.md#resuming-an-interrupted-trip).
+bite, the jolt of a landing — used to drop the satellite out of `FLIGHT` into `HOSTED` (the default
+until 2026-12-04), where it stopped recording and started hunting for a home network 5 km away, and
+the trip's data ended there silently. Since 2026-09-03 `FLIGHT` resumes itself when there is no
+mains at boot, under fences that numbered four then and six now, and says so on the radio either way
+— `src/cubesat/obc/resume.py`, with the reasoning under [Open questions](#open-questions) and the
+field reference in [the README](../README.md#resuming-an-interrupted-trip).
 
 **The evidence only runs one way, and that is why plugging in does not end a trip.** No mains is
 reliable: a desk is always in a socket. Mains present is not the converse — the X728 sees power on
 its own DC jack, and a power bank on a long walk looks exactly like a wall socket. So the absence of
 mains is allowed to *resume* a profile, while its presence is never allowed to *leave* one: an
-automatic return to `HOSTED` would close the mission halfway through a trip and lose the rest of the
+automatic return to `GROUND` would close the mission halfway through a trip and lose the rest of the
 track, which is the same silent loss in a new costume. Ending a trip stays a human decision, taken
-through `set_profile`, a TTL or a power cycle.
+through `set_profile`, `reboot`, a TTL or a power cycle.
 
 ---
 
@@ -607,13 +679,15 @@ The full per-service reference — responsibilities, MQTT contract, device owner
 |---|---|---|
 | **Essential bus** | `mosquitto`, `cubesat-hostd`, `cubesat@obc`, `cubesat@eps` | every profile, always |
 | Mission | `cubesat@adcs`, `cubesat@payload`, `cubesat@dhs` | active profiles |
-| Link | `cubesat@comms` | profiles with a permitted downlink |
-| Presentation | `cubesat-dashboard` | `DEMO`, `EXPO`, `DIAG` |
-| External | whatever `external_units` lists | `HOSTED`, `DEMO` |
+| Link | `cubesat@comms` | every profile but `MAINTENANCE` |
+| Presentation | `cubesat-dashboard` | `GROUND` |
 
-**EPS belongs in the essential tier** even though `HOSTED` has no mission: it is the only source
-of the battery telemetry that drives `CRITICAL`, and a satellite that cannot see its own battery
-cannot protect its filesystem.
+There used to be a fifth tier, *External* — whatever the `external_units` registry listed, run in
+the desk profiles. It went with the registry on 2026-12-04: the Pi runs nothing but the satellite.
+
+**EPS belongs in the essential tier** even though `MAINTENANCE` has no mission: it is the only
+source of the battery telemetry that drives `CRITICAL`, and a satellite that cannot see its own
+battery cannot protect its filesystem.
 
 **Persistence moves out of COMMS into its own service, `DHS`** — the Data Handling Subsystem, the
 OBDH / mass-memory role on a real spacecraft. The reason is a use case, not taste: in `FLIGHT` and
@@ -648,20 +722,21 @@ Database files live in `/var/lib/cubesat/` (`CUBESAT_DATA_DIR`), not in the chec
 
 | Profile | SQLite | GNSS track | Remote API | LoRa | Photos |
 |---|---|---|---|---|---|
-| `HOSTED` | no | no | ~~heartbeat only~~ no | **listen only** | no |
-| `DEMO` | **no** (a RAM ring for the charts) | no | ~~yes~~ no | yes | on demand, never stored |
-| `EXPO` | **no** (a RAM ring for the charts) | no | no (no internet) | yes | on demand, never stored |
+| `GROUND` | **no** (a RAM ring for the charts) | no | no | listens and answers, beacon off | on demand, never stored |
 | `FLIGHT` | `comms.db` | **yes, the point of the profile** | no | duty-cycled | a frame every 5 min |
-| `DIAG` | `diag.db` | yes | no | yes | a frame every 5 min |
 | `MAINTENANCE` | no | no | no | no | no |
+
+There is one database. `DIAG` wrote a second, `diag.db`, until it was retired on 2026-12-04; a
+rehearsal is now a short `FLIGHT`, recorded into `comms.db` like any trip and deleted from the
+archive afterwards.
 
 **There is no remote ground-station API.** No deployment was ever made, and the ground segment is
 being rebuilt as an interface over the satellite's own dashboard rather than a service the
 satellite reports into — so `downlink` names one channel, and the column that used to track the
-other is gone with it. And `HOSTED` is not silent:
-COMMS runs there to *listen* — every boot lands in `HOSTED`, a field reboot included, and an
-uplinked `set_profile` over LoRa is then the only way back in without SSH. `STANDBY` has no row in
-the beacon table, so on the desk the radio hears everything and transmits nothing on its own. The
+other is gone with it. And `GROUND` is not silent: COMMS runs there to *listen* — every boot lands
+in `GROUND`, a field reboot and a `reboot` over the radio included, and an uplinked command over
+LoRa is then the way in without SSH. The beacon starts off there, so on the desk the radio hears
+everything, answers what it is asked, and volunteers nothing until somebody says `beacon on`. The
 one deliberately deaf profile is `MAINTENANCE` (COMMS is not running at all — reflashing the Heltec
 needs the serial port free).
 
@@ -698,17 +773,19 @@ Calling the field profile `MISSION` was considered and rejected, for the same re
 rejected next to `OBC`: this document already uses "mission state" for the other axis, and
 `MISSION` profile / mission state / mission session in one system is three meanings for one word.
 
-More importantly, missions are not exclusive to one profile. A `DEMO` at home and an `EXPO` at a
-library are both sessions worth keeping and comparing. Reserving "mission" for **the recorded
-session** makes it the concept that spans profiles, which is what the dashboard actually needs.
-`FLIGHT` stays the name of the profile that records one autonomously.
+More importantly, when this was decided missions were not meant to be exclusive to one profile: a
+demonstration at home and one at a library (then `DEMO` and `EXPO`) were both meant to be sessions
+worth keeping and comparing. Since 2026-09-01 only `FLIGHT` records (see the last of the
+[Open questions](#open-questions)), but the naming argument did not depend on that: reserving
+"mission" for **the recorded session** keeps the word for one thing, and `FLIGHT` stays the name of
+the profile that records one autonomously.
 
 ### Lifecycle
 
 | Event | Effect |
 |---|---|
 | Profile applied, persistence permitted, state reaches `NOMINAL` | `DHS` opens a mission |
-| Profile changed, or `MAINTENANCE`/`HOSTED` entered | Mission closed, `end_reason = profile_change` |
+| Profile changed (`GROUND` or `MAINTENANCE` entered) | Mission closed, `end_reason = profile_change` |
 | Graceful shutdown | Mission closed, `end_reason = shutdown` |
 | `CRITICAL` | `DHS` flushes and closes, `end_reason = battery_critical` |
 | Power loss, watchdog, kernel panic | Nothing closes it — see below |
@@ -736,10 +813,13 @@ cubesat profile flight --mission "walk to work"
 
 Labels are for grouping in the dashboard, not for identity — two runs labelled the same are still
 two missions. Photos are filed per mission (`photos/<mission_id>/`) so a gallery groups the
-same way the charts do — per mission **and per database**, since `comms.db` and `diag.db` number
-their missions independently and a `DIAG` run therefore files under `photos-diag/<mission_id>/`.
-A sibling root rather than a level of nesting, so the directory name stays the run of digits
-retention's deletion fence is an allowlist for.
+same way the charts do — per mission **and per database**, because two databases number their
+missions independently, from 1. Until 2026-12-04 there were two: `DIAG` wrote `diag.db` and filed
+its frames under the sibling root `photos-diag/<mission_id>/` — a sibling rather than a level of
+nesting, so the directory name stayed the run of digits retention's deletion fence is an allowlist
+for. `DIAG` is gone and there is one database again, but the mapping is kept
+(`common/config.py` → `photos_root_for`): it is what makes "a mission id names a directory only
+together with its database" a rule in code rather than a coincidence of there being one file.
 
 ### Schema
 
@@ -761,8 +841,9 @@ owns it — and gains `mission_id`. Alongside it:
 `rows` and `distance_m` are derived values kept on the mission row on purpose: a listing of forty
 missions should not have to scan the telemetry table forty times to render.
 
-`DIAG` sessions are missions too, in `diag.db` — same schema, so the same dashboard code
-renders a bench run and a trip without a special case.
+A rehearsal on the desk is a short `FLIGHT`, and therefore an ordinary mission in `comms.db` — the
+same rows, rendered by the same dashboard code, and removed with the archive's delete once it has
+been looked at. (Until 2026-12-04 it was a `DIAG` session in `diag.db`, same schema.)
 
 ### What this does not include
 
@@ -783,8 +864,9 @@ On board, the `cubesat-dashboard` service:
 - serves the static React build
 - answers a small **read-only** REST surface: the current session for the charts, the mission
   archive, one mission with its telemetry, attitude and radio traffic, and the mission photographs.
-  The database it reads follows DHS from the retained `dhs_status`, so a `DIAG` rehearsal is read
-  out of `diag.db` rather than out of last week's trip
+  The database it reads follows DHS from the retained `dhs_status` — one file today, since `DIAG`'s
+  `diag.db` was retired, but the rule is what keeps the listing and the recorder looking at the
+  same file whatever DHS opens
 - and **pushes nothing.** There is deliberately no WebSocket: browsers subscribe to mosquitto's own
   WebSocket listener and receive every retained message the moment they connect, so this project
   contains no MQTT→WebSocket bridge to write, to test, or to keep in step with the topic list. The
@@ -799,29 +881,31 @@ local service, a mission exported to a static file for a public demo with no bac
 later a Meshtastic receiver on USB. One dashboard codebase for all of them, and no PHP or MySQL
 anywhere.
 
-**Address.** `http://cubesat` alone is unreliable: in client mode (`DEMO`) resolution goes
-through mDNS, so `http://cubesat.local` is the address that actually works from a phone or a
-tablet, and that is what should be printed on the demo card. In AP mode (`EXPO`) `hostd`'s
-`dnsmasq` can additionally answer the bare `cubesat`, since it owns DNS for that network.
+**Address.** `http://cubesat` alone is unreliable: when `GROUND` has joined a home network,
+resolution goes through mDNS, so `http://cubesat.local` is the address that actually works from a
+phone or a tablet. When it has fallen back to its own access point, the address is fixed at install
+time (`CUBESAT_AP_ADDRESS`, `http://192.168.66.1/` by default), and that is what belongs on the
+sticker on the frame, beside a QR code that joins the network.
 
 ---
 
 ## Safety and recovery
 
 **`FLIGHT` turns off Wi-Fi, which means no SSH.** A mistyped profile must not require opening
-the frame. Four layers, in order of preference — the first is a consequence of
+the frame. Three layers, in order of preference — the first is a consequence of
 [not persisting the profile](#the-profile-is-deliberately-not-persisted):
 
-0. **Power cycle.** Pull power, put it back. The satellite boots into `HOSTED`, joins the home
-   network, and SSH is reachable. No radio, no timer, no tooling — this is why the profile is
-   not persisted.
-1. **LoRa uplink.** `set_profile` arrives over the radio through COMMS' existing re-publish
-   path. This is the primary way back, and it is the reason the LoRa work is a prerequisite for
-   `FLIGHT` rather than a nice-to-have.
+0. **Power cycle.** Pull power, put it back. The satellite boots into `GROUND`, joins the home
+   network or raises its own access point, and SSH is reachable. No radio, no timer, no tooling —
+   this is why the profile is not persisted.
+1. **LoRa uplink.** `profile ground` arrives over the radio through COMMS' existing re-publish
+   path, and so does `reboot` — the power cycle above, done from a phone, and recorded as one so
+   that it cannot resume the `FLIGHT` it was sent to end. This is the primary way back, and it is
+   the reason the LoRa work is a prerequisite for `FLIGHT` rather than a nice-to-have.
 2. **Profile TTL.** A profile may carry an expiry (`ttl_minutes`). On expiry the satellite falls
-   back to `HOSTED`, bringing Wi-Fi and SSH back. `FLIGHT` gets a default TTL sized to a trip
-   (a working day, say); `HOSTED` has none — it is where an expiry lands, so an expiry on it
-   would be a loop with nowhere to go.
+   back to `GROUND`, bringing Wi-Fi and SSH back. `FLIGHT` gets a default TTL sized to a trip
+   (600 minutes, a working day); `GROUND` has none — it is where an expiry lands, so an expiry on
+   it would be a loop with nowhere to go.
 
    The duration travels with the request and comes back as an absolute deadline: `hostd`
    publishes `ttl_expires_at` in its retained status, and `obc` decides what reaching it means.
@@ -829,10 +913,14 @@ the frame. Four layers, in order of preference — the first is a consequence of
    decides — and it has a concrete payoff: an `obc` restart mid-flight recovers the deadline from
    the retained message instead of quietly dropping the safety net. Timing it inside `obc` alone
    would mean a `FLIGHT` profile whose expiry evaporates the first time that process restarts.
-3. **Mains as a signal.** EPS already detects external power via the X728 PLD pin. Plugging the
-   satellite in is an unambiguous "I am back at a desk" gesture, and can be made to request
-   `HOSTED` — deliberately a *request* through the normal path, not a silent override, so the
-   behaviour is visible in the logs.
+
+There was a fourth layer here until 2026-09-03 — **mains as a signal**, plugging in read as "I am
+back at a desk" and turned into a request for the desk profile. It was taken out when the resume was
+written, because the evidence only runs one way: *no* mains proves the satellite is not on a desk,
+but mains present does not prove it is on one — a power bank on a walk looks exactly like a wall
+socket. See [The profile is deliberately NOT persisted](#the-profile-is-deliberately-not-persisted).
+EPS still reports `external_power`, and the power policy uses it to suppress the power-driven
+descents; it changes no profile anywhere.
 
 **`CRITICAL` outranks the profile.** It is the only state permitted to change host power. Every
 other conflict resolves in the profile's favour.
@@ -863,7 +951,8 @@ would be stamped from the epoch of the last boot.
 - **SD card wear in `FLIGHT`.** Continuous SQLite writes plus journald on a card, unattended,
   on battery. The database half is done — `dhs/schema.py` opens WAL with `synchronous = NORMAL`,
   which also lets DASHBOARD read the file while DHS writes it — and narrowing persistence to
-  `FLIGHT` and `DIAG` removed the demonstrations that were wearing the card for nothing. What is
+  `FLIGHT` (and, until it was retired, `DIAG`) removed the demonstrations that were wearing the card
+  for nothing. What is
   still open is journald: `Storage=volatile` in that profile has not been set.
 - ~~**Sensor cadence has nowhere to come from.**~~ **Closed.** It was the trap that made
   `LOW_POWER` meaningless: ADCS did not subscribe to `cubesat/obc/status` at all and its 0.5 s
@@ -885,8 +974,8 @@ would be stamped from the epoch of the last boot.
 ## Open questions
 
 - **`BMP280` (`0x76`) duplicates the SEN0501 pressure reading.** Still undecided in the README's
-  address map. `DIAG` is the natural place to settle it: log both and compare them over a few
-  hours.
+  address map. A short `FLIGHT` on the desk is the natural place to settle it: log both and compare
+  them over a few hours.
 - ~~**Recovering a trip after an unexpected reset.**~~ **Answered 2026-09-03: `FLIGHT` resumes
   itself, on physical evidence rather than on the stored command.** The deferral this replaces said
   to wait until `FLIGHT` had been used enough to know whether spurious resets happen at all. What
@@ -910,7 +999,7 @@ would be stamped from the epoch of the last boot.
   measurement, not from a memory of a command.** The satellite does not ask "what was I told an hour
   ago"; it asks "is there mains?". Absent mains at boot it is demonstrably not on a desk — the same
   X728 `PLD` signal `EPS` already reads — and the dangerous case stays safe by construction: a
-  satellite brought home flat and plugged in *has* mains, so it comes up in `HOSTED` with SSH
+  satellite brought home flat and plugged in *has* mains, so it comes up in `GROUND` with SSH
   exactly as before. The stored file answers only *what*, never *whether*, which is why
   `last-profile` can grow fields without becoming an instruction.
 
@@ -918,8 +1007,12 @@ would be stamped from the epoch of the last boot.
   [`README.md` → Resuming an interrupted trip](../README.md#resuming-an-interrupted-trip): resume
   `FLIGHT` alone — the only profile designed to run with nobody present — only while HOSTD still
   holds the default profile it applied at boot, only with the absolute TTL from before the reset
-  still in the future, and only until three short-lived sessions in a row say this is a boot loop
-  rather than a flight. The resumed run says so on the radio and in its own mission row, and so does
+  still in the future, only until three short-lived sessions in a row say this is a boot loop
+  rather than a flight, and — added 2026-12-04 — never after a ground `reboot`, which HOSTD notes as
+  `ended_by: reboot` before carrying it out: a reboot asked for from a phone means "give me the
+  satellite back", and with no mains every other fence would have let the `FLIGHT` through. A
+  retained `eps_status` counts as this boot's evidence only if its own timestamp is under 90 s old;
+  older than that, it was measured by the run that died. The resumed run says so on the radio and in its own mission row, and so does
   a refusal to resume: a satellite that silently declines is indistinguishable from one that never
   woke up. Written 2026-09-03; what it has never met is a real reset on a real trip, which is part
   of the walk in `ROADMAP.md` → W10.
@@ -933,9 +1026,14 @@ would be stamped from the epoch of the last boot.
   dashboard.** The PHP groundstation becomes an interface over several data sources and keeps no
   backend of its own, so `CloudApi`, the cloud half of COMMS and the `downlink.api` flag were
   removed outright rather than left switchable.
-- **Profile change while `SAFE`.** Should a human be allowed to move a fault-latched satellite
-  into `EXPO` to show it to an audience? Probably yes, with the fault clearly displayed — but
-  it needs deciding rather than falling out of the implementation.
+- **Profile change while `SAFE`.** As first asked — may a human move a fault-latched satellite into
+  `EXPO` to show it to an audience? — this is moot since 2026-12-04: the show profile is now
+  `GROUND`, which is also where every boot, every `reboot` and every TTL lands, so it cannot be a
+  profile a fault keeps the satellite out of. What is left is the question underneath, and it has
+  so far been answered by the implementation rather than decided: a profile change clears the fault
+  latch and re-runs `DEPLOY`, which re-latches `SAFE` if the fault is still there to be found. That
+  is right for a subsystem that is missing; it is less obviously right for a fault `DEPLOY` cannot
+  see, which a profile change would quietly forget. Tracked as `ROADMAP.md` → Q4.
 - **A watchdog under the satellite.** The BCM SoC carries a hardware watchdog nothing here uses
   (`/dev/watchdog0`, ~15 s maximum), and systemd would drive it from one line. Three separable
   decisions — the SoC timer under PID 1, a per-unit `WatchdogSec=` fed from the heartbeat every
@@ -944,8 +1042,9 @@ would be stamped from the epoch of the last boot.
   would bring the satellite back up in the state the shutdown exists to prevent. Raised 2026-09-03;
   the argument is in `ROADMAP.md` → Q5.
 - ~~**Should `DEMO` and `EXPO` record at all, or is a mission the privilege of `FLIGHT`?**~~
-  **Answered 2026-09-01: a mission is the privilege of `FLIGHT`** (and of `DIAG`, which rehearses
-  it into a separate file). Raised 2026-08-31 because three of the first eleven missions on the
+  **Answered 2026-09-01: a mission is the privilege of `FLIGHT`** (and was of `DIAG`, which
+  rehearsed it into a separate file until it was retired on 2026-12-04; the demonstration profiles
+  asked about here are `GROUND` today). Raised 2026-08-31 because three of the first eleven missions on the
   satellite came from demonstrations rather than trips, and because both original reasons for the
   wide setting had expired: the public demo now runs on generated data, and export to the hosting is
   planned from `FLIGHT` only. The deciding argument is the use case, not the bookkeeping — `FLIGHT`
@@ -953,7 +1052,8 @@ would be stamped from the epoch of the last boot.
   no track to record, while the SD card is the one component here that wears out by being written to.
 
   What made this more than a one-line change is a coincidence in the profile table: **`FLIGHT` is the
-  one recording profile with no dashboard, and `DEMO`/`EXPO` are the only ones that have one.** So
+  one recording profile and has no dashboard, and `GROUND`, the one profile with a dashboard,
+  records nothing.** So
   narrowing persistence naively would have put the record where nothing displays it and the display
   where there is nothing to record. Three things were built to keep the display whole:
 
@@ -965,7 +1065,8 @@ would be stamped from the epoch of the last boot.
     was running on.
   - **A bounded ring in `DASHBOARD`** (`dashboard/live.py`), fed by that topic, holding
     `dashboard.live_history_rows` (720, about six hours at the `NOMINAL` cadence). Deliberately on
-    the satellite rather than in the browser: `EXPO` means visitors arriving one at a time and
+    the satellite rather than in the browser: a room of visitors on `GROUND`'s access point means
+    people arriving one at a time and
     opening the page one at a time, so a per-page buffer would give each of them a chart starting
     from zero points, lose everything on a reload, and make "what the satellite is showing" a
     function of who opened a tab when.
@@ -1001,7 +1102,7 @@ Ordered so that each phase is independently useful and testable.
 | **P4** ✅ | `STANDBY` and `CRITICAL` states; real `DEPLOY` self-test; every service derives its cadence from `obc/status`; `LOW_POWER` knobs; recovery hysteresis; graceful `poweroff` | The state machine finally does something measurable |
 | **P5** ✅ | AP mode in `hostd` (NetworkManager + `dnsmasq` + mDNS); `cubesat-dashboard` service — read-only REST and **no WebSocket**, which is where the phase as agreed changed: browsers subscribe to mosquitto's own listener instead, so there is no bridge to keep in step; groundstation client reworked for a local backend; profile `EXPO` | A satellite that can be shown to a room with no internet |
 | **P6** `[~]` | Power saving; profile TTL; mains-as-signal; GNSS track verified end to end; profile `FLIGHT` | The autonomous logging profile |
-| ~~**P7**~~ | ~~Profile `DIAG`: I2C sweep, full-rate polling, self-test report, separate persistence~~ **Retired 2026-09-01.** The sweep and the self-test report are what `DEPLOY` does on every ascent in every profile; the full-rate polling was `cadence_scale: 0.2`, i.e. ADCS at 10 Hz on a 10 kHz bus, and was removed rather than built on. `DIAG` keeps its separate database and becomes a rehearsal of `FLIGHT` — see the profile table | — |
+| ~~**P7**~~ | ~~Profile `DIAG`: I2C sweep, full-rate polling, self-test report, separate persistence~~ **Retired 2026-09-01.** The sweep and the self-test report are what `DEPLOY` does on every ascent in every profile; the full-rate polling was `cadence_scale: 0.2`, i.e. ADCS at 10 Hz on a 10 kHz bus, and was removed rather than built on. `DIAG` kept its separate database and became a rehearsal of `FLIGHT`, and was itself retired on 2026-12-04 in favour of a short `FLIGHT` — see [Six became three](#six-became-three-2026-12-04) | — |
 | **P8** ✅ | Docs and tests kept in line as each change lands rather than as a phase of its own. Closed 2026-09-01 with the sweep that removed the last places a test asserted a shipped configuration value instead of computing from it — cadences, the SAFE listen ratio, and the power thresholds now all derive from the constant they are about | Tests that do not break when a legitimate setting changes |
 
 `ROADMAP.md` items H1–H7 (the hardware abstraction layer) stopped being a nice-to-have and became
@@ -1028,7 +1129,7 @@ read it as "what the rewrite changed", not as work outstanding.*
 | `src/cubesat/dhs/` | **New** — owns the database: packet assembly, writes gated on profile, cadence from state, position columns, the `missions` table and its lifecycle, retention |
 | `src/cubesat/hal/` | **New** — `typing.Protocol` interfaces, real drivers, mocks, and the shared I2C advisory lock |
 | layout | `src` becomes a real src layout: the package is `cubesat`, installed editable, launched as `python -m cubesat.<service>`. No more `src.*` imports or `PYTHONPATH=.` |
-| runtime data | Out of the checkout: `/var/lib/cubesat/` (databases, one photo root per database, `last-profile`), `/run/cubesat/` (bus lock, socket), created at boot by `systemd-tmpfiles` from `config/tmpfiles.d/cubesat.conf` — not by `StateDirectory`/`RuntimeDirectory`, which re-chown the tree to the starting unit's own user and so let root-owned HOSTD lock the unprivileged services out |
+| runtime data | Out of the checkout: `/var/lib/cubesat/` (databases, one photo root per database, `last-profile`), `/run/cubesat/` (bus lock, socket) — HOSTD's own files, `last-profile` and the socket among them, moved to root-only `/var/lib/cubesat-hostd/` and `/run/cubesat-hostd/` on 2026-12-04 — created at boot by `systemd-tmpfiles` from `config/tmpfiles.d/cubesat.conf` — not by `StateDirectory`/`RuntimeDirectory`, which re-chown the tree to the starting unit's own user and so let root-owned HOSTD lock the unprivileged services out |
 | `src/cubesat/comms/mesh.py` | Rewritten on `meshtastic` (P0, already planned in `PLAN.md`) |
 | `src/cubesat/adcs/`, `src/cubesat/payload/` | Subscribe to `obc/status`; interval from state via `common/cadence.py` |
 | `src/cubesat/common/` | New `service.py` base class, `states.py` enums, `topics.py`, `cadence.py`; profile loading; LoRa keys replaced |

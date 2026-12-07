@@ -166,6 +166,10 @@ _TABLE = {
     "profile": _profile,
     "restart": _restart,
     "beacon": _beacon,
+    # Back to GROUND from anywhere, FLIGHT above all (2026-12-04). Relayed to
+    # OBC, which asks HOSTD after REBOOT_DELAY_SEC; answered at once, because
+    # after the delay there is nobody left to answer.
+    "reboot": _bare("reboot"),
     # The name this verb had until 2026-09-01, kept because it may be in
     # somebody's muscle memory and answering `err=unknown` to a command that
     # worked last week is worse than carrying one extra line. Undocumented on

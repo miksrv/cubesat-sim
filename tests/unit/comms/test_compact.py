@@ -27,6 +27,7 @@ def canonical(text):
         ("!photo", {"command": "take_photo"}),
         ("!recover", {"command": "recover"}),
         ("!safe", {"command": "safe_mode"}),
+        ("!reboot", {"command": "reboot"}),
         ("!profile FLIGHT", {"command": "set_profile", "params": {"profile": "FLIGHT"}}),
         ("!beacon on", {"command": "set_comms_config", "params": {"beacon_enabled": True}}),
         ("!beacon off", {"command": "set_comms_config", "params": {"beacon_enabled": False}}),
@@ -89,6 +90,7 @@ def test_ordinary_chat_is_not_compact():
     ("text", "expected"),
     [
         ("ping", {"command": "ping"}),
+        ("reboot", {"command": "reboot"}),
         ("profile FLIGHT", {"command": "set_profile", "params": {"profile": "FLIGHT"}}),
         ("beacon off", {"command": "set_comms_config", "params": {"beacon_enabled": False}}),
     ],

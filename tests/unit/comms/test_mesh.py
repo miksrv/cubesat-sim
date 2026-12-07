@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import logging
 
+from cubesat.comms import mesh
 from cubesat.comms.mesh import MeshChannel
 from cubesat.hal.interfaces import RadioMessage
 from cubesat.hal.mock.radio import MockRadio
@@ -118,6 +119,8 @@ def test_a_radio_inbox_that_cannot_be_read_costs_a_cycle_and_not_the_service(cap
     with caplog.at_level(logging.ERROR):
         assert channel.receive() == []
     assert "radio inbox" in caplog.text
+    # And the status stops claiming a working radio: revive() then reopens it.
+    assert channel.present is False
 
 
 def test_closing_gives_the_radio_back():
@@ -161,3 +164,102 @@ def test_a_driver_without_them_reports_nulls_rather_than_failing():
     # neither.
     described = MeshChannel(MockRadio(), LOG).describe()
     assert described["node"] is None and described["region"] is None
+
+
+# ── revive ──────────────────────────────────────────────────────────────────
+
+
+class FlakyRadio(MockRadio):
+    """Answers the probe only once told to; counts every open and close."""
+
+    def __init__(self):
+        super().__init__()
+        self.answers = False
+        self.probes = 0
+        self.closes = 0
+
+    def probe(self):
+        self.probes += 1
+        return self.answers
+
+    def close(self):
+        self.closes += 1
+
+
+class Ticker:
+    def __init__(self):
+        self.now = 0.0
+
+    def __call__(self):
+        return self.now
+
+
+def test_a_radio_that_is_present_is_left_alone():
+    radio = FlakyRadio()
+    radio.answers = True
+    channel = MeshChannel(radio, LOG)
+    channel.open()
+    channel.revive()
+    assert (radio.probes, radio.closes) == (1, 0)
+
+
+def test_a_radio_that_was_still_booting_is_reopened():
+    # The Heltec still booting through COMMS' first seconds used to leave a
+    # satellite that never heard an uplink in any profile without a beacon.
+    radio = FlakyRadio()
+    channel = MeshChannel(radio, LOG, clock=Ticker())
+    assert channel.open() is False
+    radio.answers = True
+
+    channel.revive()
+
+    assert channel.present is True
+    # Closed first, so a stale interface is dropped rather than reused.
+    assert radio.closes == 1
+
+
+def test_reopening_backs_off_and_resets_once_the_radio_answers():
+    radio = FlakyRadio()
+    clock = Ticker()
+    channel = MeshChannel(radio, LOG, clock=clock)
+
+    channel.revive()  # fails: the next try is REOPEN_BACKOFF_SEC[0] away
+    assert radio.probes == 1
+    clock.now = mesh.REOPEN_BACKOFF_SEC[0] - 0.1
+    channel.revive()
+    assert radio.probes == 1
+
+    clock.now = mesh.REOPEN_BACKOFF_SEC[0]
+    channel.revive()  # fails again: now the second step
+    assert radio.probes == 2
+    clock.now += mesh.REOPEN_BACKOFF_SEC[1] - 0.1
+    channel.revive()
+    assert radio.probes == 2
+
+    clock.now += 0.1
+    radio.answers = True
+    channel.revive()
+    assert channel.present is True
+    assert channel._failed_reopens == 0
+
+
+def test_the_backoff_stops_growing_at_its_last_step():
+    radio = FlakyRadio()
+    clock = Ticker()
+    channel = MeshChannel(radio, LOG, clock=clock)
+    for _ in range(len(mesh.REOPEN_BACKOFF_SEC) + 2):
+        channel.revive()
+        clock.now = channel._next_reopen
+    before = clock.now
+    channel.revive()
+    assert channel._next_reopen - before == mesh.REOPEN_BACKOFF_SEC[-1]
+
+
+def test_a_present_radio_forgets_earlier_failures():
+    radio = FlakyRadio()
+    channel = MeshChannel(radio, LOG, clock=Ticker())
+    channel.revive()
+    assert channel._failed_reopens == 1
+    channel.present = True
+    channel.revive()
+    assert channel._failed_reopens == 0

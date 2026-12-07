@@ -10,7 +10,7 @@ Three decisions this module exists to protect:
 
 * **OBC writes no file and restores nothing.** The active profile is learned
   only from the retained ``host_status``. Every boot therefore starts in
-  ``HOSTED``, which is what makes a power cycle a recovery path from any profile
+  ``GROUND``, which is what makes a power cycle a recovery path from any profile
   — a satellite that hit ``CRITICAL`` on a trip and is plugged in at a desk
   hours later must not come back up with Wi-Fi off and no SSH. HOSTD writes
   ``last-profile`` and publishes it; what that file names may be *requested*

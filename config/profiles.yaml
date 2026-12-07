@@ -9,165 +9,85 @@
 # and a boot means the situation is no longer known: a satellite that hit
 # CRITICAL on a trip and is plugged in at a desk hours later must not come back
 # up with Wi-Fi off and no SSH. This also makes a power cycle the simplest
-# recovery path from any profile.
+# recovery path from any profile — and since 2026-12-04 so is `reboot` over the
+# radio, which ends the run on purpose so that FLIGHT does not resume itself.
 #
 # NOTE: network mode "off" must stay quoted. YAML 1.1 parses a bare off as the
 # boolean false, which reaches the loader as an invalid network mode.
 
-default_profile: HOSTED
+default_profile: GROUND
 
-# HOSTD may start and stop the cubesat-* units plus exactly these. An explicit
-# allowlist, so a typo in a profile cannot take down sshd.
-#
-# A profile's own external_units field says which of these it wants running:
-# "start" for all of them, "stop" for none, or a list naming exactly the ones it
-# wants — the list is what a profile uses when one unrelated service belongs on
-# the desk and another only during a demonstration. Naming a unit that is not
-# registered here fails at load; whatever a profile does not ask for is stopped,
-# so the field is read as the whole intent and never as a change to it.
-# Verified against the Pi 2026-08-28: these are the unit names as they exist
-# there. A registered unit that does not exist fails `systemctl start`, and one
-# failure marks the whole profile as partially applied — so this list must
-# mirror `systemctl list-unit-files`, not intentions.
-external_units:
-  - unit: tars-bot.service
-    requires_internet: true
-  - unit: telegram-business-bot.service
-    requires_internet: true
-  - unit: telegram-support-bot.service
-    requires_internet: true
-  - unit: starmap.service
-    requires_internet: true
+# HOSTD may start and stop the four cubesat@ mission services and the dashboard,
+# and nothing else a profile can name (hostd/allowlist.py is the inventory).
+# Until 2026-12-04 there was an external_units registry here: the Pi also ran a
+# star map and a few Telegram bots, and profiles decided when those ran. The Pi
+# hosts nothing but the satellite now, and the registry went with them — the
+# loader refuses the key rather than ignoring it.
 
 profiles:
 
-  # Default. On the desk, mains powered, hosting unrelated services. The
-  # satellite itself is idle: OBC and EPS run (EPS because a satellite that
-  # cannot see its own battery cannot protect its filesystem) — and COMMS,
-  # which runs here to LISTEN. Every boot lands in HOSTED, including a reboot
-  # in the field, where there is no home network and no SSH and an uplinked
-  # set_profile over LoRa is the only way back in. Listening costs nothing;
-  # STANDBY has no row in the beacon table, so the radio hears everything and
-  # says nothing on its own.
-  HOSTED:
-    mission: standby
-    # advertise_mdns matters here more than anywhere: HOSTED is where every
-    # boot lands, and without avahi `cubesat.local` — the only name SSH and
-    # the desk tooling know — goes dark (bench-found 2026-08-28).
-    network: { mode: client, advertise_mdns: true }
-    external_units: start
-    services: [comms]
-    dashboard: false
-    persistence: none
-    # The lora flag permits listening; transmission is additionally rationed by
-    # the per-state beacon table, which never names STANDBY.
-    downlink: { lora: true }
-    power: { governor: ondemand, cadence_scale: 1.0 }
-    ttl_minutes: null
-
-  # Showing the satellite off at home: full stack alongside the unrelated
-  # services, home network up, dashboard reachable from a phone on the LAN.
+  # Default: every boot lands here, a reboot in the field and a reboot over the
+  # radio included. Somebody is looking at the satellite — the full stack runs,
+  # the dashboard is up, and nothing is written to the card.
+  #
+  # Wi-Fi joins whatever network NetworkManager remembers; if none has connected
+  # within fallback_after_sec, the satellite raises its own access point
+  # instead, so it is reachable at the address on its sticker wherever it was
+  # switched on. Decided once per apply: it does not go back to looking for the
+  # home network while visitors are on the access point (see NetworkSpec).
   #
   # persistence: none, decided 2026-09-01 (Q7). A demonstration is not a
-  # mission: the satellite sits on a desk, so there is no track to record, and
-  # every showing used to leave a row in the same table as real trips — three of
-  # the first eleven missions came from demos. What the dashboard needs instead
-  # is served without touching the card: the live widgets read the broker, and
-  # the charts' history comes from DASHBOARD's in-memory ring, fed by
+  # mission: the satellite sits on a desk, there is no track to record, and the
+  # card is the component that wears out. What the dashboard needs instead is
+  # served without touching it: the live widgets read the broker, and the
+  # charts' history comes from DASHBOARD's in-memory ring, fed by
   # cubesat/dhs/telemetry. DHS still runs — it assembles that row and it is the
   # only source of the host's own CPU, RAM and disk.
-  DEMO:
+  GROUND:
     mission: active
-    network: { mode: client, advertise_mdns: true }
-    external_units: start
+    # advertise_mdns: cubesat.local is how SSH and the desk tooling find the
+    # satellite on the home network (bench-found 2026-08-28), and how a phone
+    # on the access point can type a name rather than an address.
+    network:
+      mode: client
+      fallback: cubesat-ap
+      fallback_after_sec: 60
+      advertise_mdns: true
     services: [adcs, payload, dhs, comms]
     dashboard: true
     persistence: none
-    # The radio listens but does not beacon: the satellite is a metre away and
-    # the dashboard is open, so a beacon every minute into a shared mesh channel
-    # is noise. Listening still matters — an uplinked `set_profile` is how a trip
-    # begins, and `beacon on` (radio, SSH or the dashboard console) is how the
-    # schedule comes back inside this profile.
+    # The radio listens and answers, but does not beacon: the satellite is a
+    # metre away and the dashboard is open, so a beacon every minute into a
+    # shared mesh channel is noise. Listening is the point — `profile flight`
+    # and `reboot` arrive this way — and `beacon on` (radio, SSH or the
+    # dashboard console) brings the schedule back inside this profile.
     #
     # `beacon: false` rations the schedule and nothing else (2026-09-03). A
     # command sent to this satellite is still answered over the radio, because
-    # replies are gated on `lora` — the envelope — and not on this flag. Three
-    # commands were obeyed and left unacknowledged here on 2026-09-02, which is
-    # what "quiet" used to mean and no longer does.
+    # replies are gated on `lora` — the envelope — and not on this flag.
     downlink: { lora: true, beacon: false }
     power: { governor: ondemand, cadence_scale: 1.0 }
     ttl_minutes: null
 
-  # Science fair, school, library, office. Own access point, no internet,
-  # usually on battery. LOW_POWER and SAFE deliberately keep the AP and the
-  # dashboard: losing the display in front of an audience because the battery
-  # hit 39% would be the wrong behaviour.
-  # persistence: none for the same reason as DEMO, and more so: a room full of
-  # visitors reloading the page must not each cost SD-card writes.
-  EXPO:
-    mission: active
-    # The access point is a NetworkManager connection by name, created once by
-    # scripts/install.sh from the operator's .env — so the SSID, the key and the
-    # address are known before leaving the house, and none of the three is in
-    # this file. A Wi-Fi password in a committed YAML is a Wi-Fi password in git;
-    # NetworkManager keeps it at 0600 under /etc/NetworkManager/system-connections/,
-    # which is where it belongs. HOSTD reads the SSID back out of the connection
-    # and publishes it on host_status, so what a visitor is told is what is
-    # actually being broadcast.
-    network: { mode: ap, connection: cubesat-ap, advertise_mdns: true }
-    external_units: stop
-    services: [adcs, payload, dhs, comms]
-    dashboard: true
-    persistence: none
-    # Quiet by default, for the same reason as DEMO — and more so in a room full
-    # of people with radios. Quiet is the schedule only: a command from the
-    # `CubeSat` channel is still answered.
-    downlink: { lora: true, beacon: false }
-    power: { governor: ondemand, cadence_scale: 1.0 }
-    ttl_minutes: null
-
-  # On the move: a trip, the walk to work. Wi-Fi down, so LoRa is the only way
-  # in or out. Records a GNSS track — that is the point of the profile.
+  # On the move: a trip, the walk to work. Nobody is looking at the satellite.
+  # Wi-Fi down — which is also what takes SSH and the dashboard away; sshd
+  # itself is never stopped — so LoRa is the only way in or out. Records a GNSS
+  # track and photographs itself every photos.mission_interval_sec; that is the
+  # point of the profile. Ways back: `profile ground` or `reboot` over the
+  # radio, the TTL below, or a power cycle on mains (resume.py).
+  #
+  # Rehearsing it on the desk is a short FLIGHT, looked at afterwards in the
+  # archive and deleted from there (DIAG, which did this into a second
+  # database, was retired on 2026-12-04).
   FLIGHT:
     mission: active
     network: { mode: "off" }
-    external_units: stop
     services: [adcs, payload, dhs, comms]
     dashboard: false
     persistence: mission_db
     downlink: { lora: true }
     power: { governor: powersave, cadence_scale: 1.0 }
-    ttl_minutes: 600          # ~a working day, then fall back to HOSTED
-
-  # FLIGHT, rehearsed on the desk. Redefined 2026-09-01: this profile used to
-  # mean "everything polled fast after a re-assembly", and that job turned out
-  # to belong elsewhere — the I2C sweep and the self-test report are what DEPLOY
-  # already does on every ascent, in every profile.
-  #
-  # What has no other home is the question "will the trip I am about to take
-  # actually be recorded": FLIGHT takes Wi-Fi down, so the one profile whose
-  # recording matters most is the one whose recording cannot be watched. DIAG is
-  # FLIGHT with the network and the dashboard kept — same cadences, same radio,
-  # same automatic photography, mission written by the same code through the same
-  # migrations — into diag.db rather than comms.db, so a rehearsal never lands in
-  # the archive of real trips.
-  #
-  # cadence_scale is 1.0, not the 0.2 this profile used to carry: a rehearsal at
-  # five times the real rate rehearses something else, and 10 Hz on a bus clamped
-  # to 10 kHz was a standing question of its own.
-  #
-  # downlink.lora is true for the same reason the dashboard is: the beacon and
-  # the uplink are exactly what FLIGHT cannot show you.
-  DIAG:
-    mission: active
-    network: { mode: client, advertise_mdns: true }
-    external_units: stop
-    services: [adcs, payload, dhs, comms]
-    dashboard: true
-    persistence: diag_db
-    downlink: { lora: true }
-    power: { governor: ondemand, cadence_scale: 1.0 }
-    ttl_minutes: 120
+    ttl_minutes: 600          # ~a working day, then fall back to GROUND
 
   # apt upgrade, git pull, reflashing the radio. Nothing of ours writes to the
   # card while the OS is being changed underneath it. The one profile where
@@ -177,9 +97,17 @@ profiles:
   MAINTENANCE:
     mission: none
     # A human is on this box over the network by definition here, and losing
-    # `cubesat.local` mid-maintenance is losing the session.
-    network: { mode: client, advertise_mdns: true }
-    external_units: stop
+    # `cubesat.local` mid-maintenance is losing the session. The block is
+    # GROUND's own, word for word, and that is load-bearing: HOSTD leaves the
+    # radio alone when the network spec has not changed, so entering
+    # MAINTENANCE from a GROUND that fell back to its access point keeps the
+    # access point — and the laptop on it — up. A plain `mode: client` here
+    # would take the AP down under the person who asked for MAINTENANCE.
+    network:
+      mode: client
+      fallback: cubesat-ap
+      fallback_after_sec: 60
+      advertise_mdns: true
     services: []
     dashboard: false
     persistence: none

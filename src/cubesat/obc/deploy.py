@@ -24,8 +24,8 @@ loose during re-assembly. Heartbeats are the health monitor's input, not this
 module's.
 
 **A GNSS fix is not a check.** It is waited for best-effort and its absence is
-logged and nothing more. ``DEMO`` and ``EXPO`` run indoors, where a fix never
-arrives; failing on it would send every indoor demonstration to ``SAFE``.
+logged and nothing more. ``GROUND`` runs indoors, where a fix never arrives;
+failing on it would send every indoor demonstration to ``SAFE``.
 """
 
 from __future__ import annotations
@@ -72,7 +72,7 @@ DEVICE_NAMES: dict[int, str] = {
     0x20: "TEL0157 GNSS",
     0x22: "SEN0501 environment",
     0x28: "BNO055 orientation",
-    0x36: "MAX17048 fuel gauge",
+    0x36: "MAX17040/41 fuel gauge",
 }
 
 #: The status topic whose first message counts as a service reporting in. DHS and
@@ -88,10 +88,10 @@ REPORT_TOPICS: dict[str, str] = {
 #: Swept in every profile, because EPS runs in every profile and is therefore in
 #: no profile's service list.
 #:
-#: Swept but **not** awaited: EPS has been up since boot, its cadence during
-#: DEPLOY is longer than the window above, and the 0x36 probe already proves the
-#: gauge answers. Its liveness is the health monitor's business, where it is
-#: watched unconditionally.
+#: Swept but **not** awaited: EPS has been up since boot and survives every
+#: profile switch, and the 0x36 probe already proves the gauge answers — a status
+#: message would add nothing the sweep has not shown. Its liveness is the
+#: health monitor's business, where it is watched unconditionally.
 ALWAYS_SWEPT: tuple[str, ...] = ("eps",)
 
 

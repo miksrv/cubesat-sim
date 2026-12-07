@@ -41,7 +41,8 @@ from cubesat.common.states import MissionState, Profile
 from cubesat.common.topics import RETAINED, TOPICS, envelope
 
 #: How long a tick may be skipped for when the cadence table says "do not act"
-#: (interval 0, e.g. the radio in SAFE). Short enough to notice a state change.
+#: (interval 0 — no cadence row uses it today). Short enough to notice a state
+#: change.
 IDLE_POLL_SEC = 1.0
 
 #: How often to repeat the "cannot reach the broker" warning. Often enough to
@@ -89,6 +90,13 @@ class Service:
         #: From the active profile's ``power.cadence_scale``.
         self.cadence_scale: float = 1.0
         self._stop = threading.Event()
+        #: Set on a mission-state change, so the main loop's sleep — computed
+        #: from the cadence of the state that just ended — is cut short and the
+        #: next tick runs on the new state's cadence. Without it, a service
+        #: that survived a profile switch slept out up to a NOMINAL 30 s into
+        #: a 20 s DEPLOY window it had nothing to say in (found in review,
+        #: 2026-12-04).
+        self._wake = threading.Event()
         self._connected = threading.Event()
         self._last_offline_warning = 0.0
 
@@ -160,8 +168,10 @@ class Service:
         the first hardware run, 2026-08-28).
 
         The default is a no-op: a service whose status already streams on its
-        DEPLOY cadence row (ADCS at 2 Hz, DHS every 2 s) needs nothing extra.
-        Override where status is published only on change.
+        DEPLOY cadence row (ADCS at 2 Hz, DHS every 2 s) needs nothing extra —
+        since a state change wakes the main loop, that row takes effect at once
+        rather than after the previous state's sleep. Override where status is
+        published only on change, or where it must not wait for a tick.
         """
 
     def on_stop(self) -> None:
@@ -190,6 +200,7 @@ class Service:
     def stop(self) -> None:
         """Ask the service to shut down. Safe to call from any thread."""
         self._stop.set()
+        self._wake.set()
 
     def _await_broker(self) -> None:
         """Give the broker a moment before the first tick — but not at the cost
@@ -214,7 +225,7 @@ class Service:
             if interval <= 0:
                 # The cadence table says do nothing in this state. Keep waking
                 # up anyway, because the state that silenced us can change.
-                self._stop.wait(IDLE_POLL_SEC)
+                self._nap(IDLE_POLL_SEC)
                 continue
             started = time.monotonic()
             try:
@@ -225,7 +236,12 @@ class Service:
                 # means, and it needs the heartbeats to keep coming to do so.
                 self.log.exception("tick failed")
             elapsed = time.monotonic() - started
-            self._stop.wait(max(0.0, interval - elapsed))
+            self._nap(max(0.0, interval - elapsed))
+
+    def _nap(self, seconds: float) -> None:
+        """Sleep until the next tick, a mission-state change, or shutdown."""
+        self._wake.wait(seconds)
+        self._wake.clear()
 
     def _shutdown(self) -> None:
         try:
@@ -330,6 +346,7 @@ class Service:
             return
         previous, self.mission_state = self.mission_state, state
         self.log.info("mission state %s -> %s", previous.value if previous else "?", state.value)
+        self._wake.set()
         try:
             self.on_state_change(previous, state)
         except Exception:

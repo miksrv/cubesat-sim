@@ -1,15 +1,15 @@
 """The current session's telemetry history, in memory rather than on the card.
 
-Since 2026-09-01 only ``FLIGHT`` and ``DIAG`` write to the database (Q7): a
-demonstration on a desk records no track worth an SD-card write. But ``DEMO`` and
-``EXPO`` are exactly the profiles that *show* the satellite, and their charts
+Since 2026-09-01 only ``FLIGHT`` writes to the database (Q7): a demonstration
+on a desk records no track worth an SD-card write. But ``GROUND`` is exactly the
+profile that *shows* the satellite, and their charts
 need a history — so the rows DHS assembles are published on
 ``cubesat/dhs/telemetry`` and kept here, in a bounded ring, for as long as the
 service is up.
 
 **Why here and not in the browser.** The obvious alternative is to let each page
-accumulate what it has seen since it was opened. It fails on the case ``EXPO``
-exists for: visitors arrive one at a time and open the page one at a time, so
+accumulate what it has seen since it was opened. It fails on the exhibition
+case: visitors arrive one at a time and open the page one at a time, so
 every one of them would see a chart starting from zero points, and "what the
 satellite is showing" would become a function of who opened a tab when. A
 reload empties it, a phone that sleeps has its tab evicted, and two people

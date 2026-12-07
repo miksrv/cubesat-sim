@@ -69,8 +69,8 @@ class AttitudeBuffer:
 
     Two properties, and each is there for a specific failure:
 
-    **Decimated on arrival, not on write.** ADCS publishes at 2 Hz, and in
-    ``DIAG`` — where ``cadence_scale`` is 0.2 against a 0.5 s interval — at 10.
+    **Decimated on arrival, not on write.** ADCS publishes at 2 Hz, and a
+    profile with a ``cadence_scale`` of 0.2 would make that 10.
     ``min_interval`` is a single ceiling across every profile and state, so a
     bench session cannot quietly turn into ten rows a second on the card. A
     sample arriving too soon after the last one accepted is dropped here, before
@@ -295,7 +295,7 @@ def build_row(
     ``mission_id`` is nullable here while the column is ``NOT NULL`` in the
     schema, and that is not a contradiction: since 2026-09-01 this row is also
     published on ``cubesat/dhs/telemetry`` for the dashboard's charts, and in
-    ``DEMO``/``EXPO`` there is no mission to belong to. A row with a null
+    ``GROUND`` there is no mission to belong to. A row with a null
     ``mission_id`` is publishable and deliberately not writable — the database
     itself refuses it, which is the check being relied on rather than a comment
     asking the caller to be careful.

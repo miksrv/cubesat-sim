@@ -29,7 +29,7 @@ TOPICS: dict[str, str] = {
     "payload_status": "cubesat/payload/status",
     "payload_data": "cubesat/payload/data",
     # Retained since 2026-09-01, and it is what "the dashboard shows the last
-    # photograph" rests on: DEMO and EXPO keep no photo history at all — the
+    # photograph" rests on: GROUND keeps no photo history at all — the
     # frame is written to a tmpfs, published here and deleted — so the broker's
     # retained copy is the only place a page opened later can find it. mosquitto
     # runs with `persistence false`, so that copy is RAM and never the card.
@@ -51,14 +51,14 @@ TOPICS: dict[str, str] = {
     # those are collected by psutil inside DHS and appear in no other message, so
     # before this topic existed a dashboard could only learn them by polling the
     # archive — which meant a profile that does not record could not show them at
-    # all. And since 2026-09-01 DEMO and EXPO deliberately do not record (Q7),
+    # all. And since 2026-09-01 GROUND deliberately does not record (Q7),
     # so this is where the charts' history comes from: DASHBOARD keeps a bounded
     # in-memory ring of these messages and serves /api/telemetry out of it.
     #
     # Retained, so a browser opening mid-session gets the current row at once
     # instead of waiting a whole DHS tick — 30 s in NOMINAL — for the host
     # metrics to appear. mission_id is null when no mission is open, which is
-    # the normal case in DEMO and EXPO.
+    # the normal case in GROUND.
     "dhs_telemetry": "cubesat/dhs/telemetry",
     "comms_data": "cubesat/comms/data",
     # One event per radio transaction — a received message, or a transmission

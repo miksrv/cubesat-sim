@@ -13,6 +13,8 @@ Everything below returns ``None`` rather than raising.
 
 from __future__ import annotations
 
+import math
+import re
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -20,6 +22,12 @@ SET_PROFILE = "set_profile"
 SAFE_MODE = "safe_mode"
 RECOVER = "recover"
 RESTART_SERVICE = "restart_service"
+REBOOT = "reboot"
+
+#: What a ``request_id`` may look like. It comes from a ground client and is
+#: logged — here and, relayed, by root's HOSTD — so one with a newline in it
+#: would forge lines in the log an operator reads first. Dropped, not escaped.
+REQUEST_ID = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
 
 #: The commands OBC answers for: the ones that are mission decisions.
 #:
@@ -27,8 +35,12 @@ RESTART_SERVICE = "restart_service"
 #: reason the whole privilege split exists: `cubesat/host/command` is root's
 #: inbox and the browser ACL denies it outright, so a ground client must not be
 #: able to publish there. It asks OBC, which decides whether to ask HOSTD.
+#:
+#: ``reboot`` likewise (2026-12-04): restarting the host is root's to do, and
+#: OBC is what turns the request into the action — after a delay that lets the
+#: radio say it was heard.
 HANDLED = frozenset(
-    {SET_PROFILE, SAFE_MODE, RECOVER, RESTART_SERVICE}
+    {SET_PROFILE, SAFE_MODE, RECOVER, RESTART_SERVICE, REBOOT}
 )
 
 
@@ -68,7 +80,11 @@ def parse(payload: dict[str, Any]) -> Command | None:
     request_id = payload.get("request_id")
     return Command(
         name=name,
-        request_id=request_id if isinstance(request_id, str) else None,
+        request_id=(
+            request_id
+            if isinstance(request_id, str) and REQUEST_ID.fullmatch(request_id)
+            else None
+        ),
         params=raw_params if isinstance(raw_params, dict) else {},
     )
 
@@ -107,5 +123,8 @@ def restart_request(command: Command) -> RestartRequest | None:
 
 def _positive_int(value: Any) -> int | None:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if not math.isfinite(value):
+        # `Infinity` is valid JSON to Python's parser, and int() of it raises.
         return None
     return int(value) if value > 0 else None

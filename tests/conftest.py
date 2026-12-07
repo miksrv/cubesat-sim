@@ -19,8 +19,16 @@ os.environ.setdefault("CUBESAT_CONFIG_DIR", str(REPO_ROOT / "config"))
 os.environ.setdefault("CUBESAT_DATA_DIR", str(_TMP / "data"))
 os.environ.setdefault("CUBESAT_RUN_DIR", str(_TMP / "run"))
 os.environ.setdefault("CUBESAT_LOG_DIR", str(_TMP / "log"))
+os.environ.setdefault("CUBESAT_HOSTD_STATE_DIR", str(_TMP / "hostd-state"))
+os.environ.setdefault("CUBESAT_HOSTD_RUN_DIR", str(_TMP / "hostd-run"))
 os.environ.setdefault("CUBESAT_MOCK_HARDWARE", "1")
-for _key in ("CUBESAT_DATA_DIR", "CUBESAT_RUN_DIR", "CUBESAT_LOG_DIR"):
+for _key in (
+    "CUBESAT_DATA_DIR",
+    "CUBESAT_RUN_DIR",
+    "CUBESAT_LOG_DIR",
+    "CUBESAT_HOSTD_STATE_DIR",
+    "CUBESAT_HOSTD_RUN_DIR",
+):
     Path(os.environ[_key]).mkdir(parents=True, exist_ok=True)
 
 import pytest  # noqa: E402

@@ -11,7 +11,7 @@ derives one through ``common/battery.py`` for the dashboard, the beacon and the
 log line below — but nothing in this file compares one, and nothing should.
 
 The thresholds themselves are not arbitrary. The unit runs off an X728 UPS in
-``EXPO`` and ``FLIGHT``, and a Raspberry Pi that browns out mid-write risks the
+``GROUND`` away from home and in ``FLIGHT``, and a Raspberry Pi that browns out mid-write risks the
 SD card — so there has to be a level at which the satellite stops working and
 saves itself, and a level below that at which it powers the host down while it
 still can.

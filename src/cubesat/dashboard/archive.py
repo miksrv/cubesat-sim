@@ -13,9 +13,10 @@ Three properties hold everything here up:
   chose it partly for this.
 * **Every query is bounded and every statement is parameterised.** A mission id
   reaches this module from a URL, and a ``limit`` from a query string.
-* **A database that is not there is not an error.** A satellite in ``HOSTED``
-  has never opened one, and a dashboard that returned 500 for "nothing has been
-  recorded yet" would be reporting a fault where there is none. Empty lists.
+* **A database that is not there is not an error.** A satellite that has only
+  ever been in ``GROUND`` has never opened one, and a dashboard that returned
+  500 for "nothing has been recorded yet" would be reporting a fault where there
+  is none. Empty lists.
 
 **A purged mission is not an empty one.** Retention deletes a mission's detail
 and stamps ``purged_at``, keeping the row: ``rows`` still says what the trip

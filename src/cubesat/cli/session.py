@@ -137,8 +137,8 @@ class Session:
         """Subscribe and return whatever retained state arrives, keyed as given.
 
         A key that is missing from the result is a topic nobody has published —
-        PAYLOAD's status in ``HOSTED``, for instance, where the service is not
-        running. That is an answer, so it is not waited out beyond the window.
+        PAYLOAD's status in ``MAINTENANCE``, for instance, where the service is
+        not running. That is an answer, so it is not waited out beyond the window.
         """
         self.subscribe(*topic_keys)
         self._wait(

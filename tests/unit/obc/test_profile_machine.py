@@ -59,8 +59,8 @@ def host_status(profile, requested=None, ttl_minutes=None, now=0.0, **extra):
 
 
 def test_a_valid_profile_is_translated_into_an_apply_profile_action(machine, applied):
-    assert machine.request("EXPO", request_id="req_010") is True
-    assert applied == [(Profile.EXPO, "req_010", None, None, False)]
+    assert machine.request("GROUND", request_id="req_010") is True
+    assert applied == [(Profile.GROUND, "req_010", None, None, False)]
 
 
 def test_an_unknown_profile_never_reaches_hostd(machine, applied, caplog):
@@ -74,37 +74,37 @@ def test_an_unknown_profile_never_reaches_hostd(machine, applied, caplog):
 
 def test_a_profile_missing_from_the_yaml_is_refused_too(clock, applied):
     trimmed = profiles.load()
-    del trimmed.profiles[Profile.DIAG]
+    del trimmed.profiles[Profile.MAINTENANCE]
     machine = ProfileMachine(
         trimmed,
         lambda profile, rid, ttl, label, resume: applied.append((profile, rid)),
         clock=clock,
     )
-    assert machine.request(Profile.DIAG) is False
+    assert machine.request(Profile.MAINTENANCE) is False
 
 
 # ── reconciling against what HOSTD achieved ──────────────────────────────────
 
 
 def test_the_achieved_profile_is_learned_only_from_host_status(machine):
-    # OBC writes no file and restores nothing: every boot starts in HOSTED, which
+    # OBC writes no file and restores nothing: every boot starts in GROUND, which
     # is what makes a power cycle a recovery path from any profile.
     assert machine.achieved is None
-    update = machine.observe(host_status("EXPO"))
-    assert update.achieved is Profile.EXPO
+    update = machine.observe(host_status("GROUND"))
+    assert update.achieved is Profile.GROUND
     # The spec that comes with it is the achieved profile's own, asserted by
-    # identity rather than by one of its values: which knobs EXPO sets is the
+    # identity rather than by one of its values: which knobs GROUND sets is the
     # profile file's business and legitimately changes (its persistence did, on
     # 2026-09-01), while "the spec follows the achieved profile" is this
     # machine's business and must not.
-    assert machine.spec.name is Profile.EXPO
+    assert machine.spec.name is Profile.GROUND
 
 
 def test_a_profile_nobody_asked_for_is_adopted_as_the_truth(machine):
     # `systemctl restart cubesat@obc` mid-demo: HOSTD holds the applied profile,
     # so whatever it reports is what the platform is, and adopting it is how OBC
     # recovers without disturbing the access point.
-    update = machine.observe(host_status("EXPO"))
+    update = machine.observe(host_status("GROUND"))
     assert update.matches_request is True
     assert update.changed is True
     assert update.active is True
@@ -113,42 +113,41 @@ def test_a_profile_nobody_asked_for_is_adopted_as_the_truth(machine):
 def test_a_mismatch_is_not_treated_as_an_application(machine, caplog):
     machine.request("FLIGHT")
     with caplog.at_level("ERROR"):
-        update = machine.observe(host_status("HOSTED", requested="HOSTED"))
+        update = machine.observe(host_status("MAINTENANCE", requested="MAINTENANCE"))
     assert update.matches_request is False
     assert "requested FLIGHT" in caplog.text
     # Still recorded as the truth about the platform — it just is not an answer
     # to our request, so the caller must not advance to DEPLOY on it.
-    assert machine.achieved is Profile.HOSTED
+    assert machine.achieved is Profile.MAINTENANCE
 
 
 def test_a_partial_application_is_reported_by_hostd_and_logged(machine, caplog):
     # The AP failed to come up. profile versus profile_requested is exactly what
     # makes that debuggable instead of mysterious.
-    machine.request("EXPO")
+    machine.request("GROUND")
     with caplog.at_level("ERROR"):
-        machine.observe(host_status("HOSTED", requested="EXPO"))
-    assert "applied HOSTED only partially" in caplog.text
+        machine.observe(host_status("MAINTENANCE", requested="GROUND"))
+    assert "applied MAINTENANCE only partially" in caplog.text
 
 
 def test_hostd_errors_are_surfaced(machine, caplog):
     with caplog.at_level("ERROR"):
-        machine.observe(host_status("DEMO", errors=["cubesat@comms.service failed"]))
+        machine.observe(host_status("GROUND", errors=["cubesat@comms.service failed"]))
     assert "cubesat@comms.service failed" in caplog.text
 
 
 def test_an_empty_error_list_says_nothing(machine, caplog):
     with caplog.at_level("ERROR"):
-        machine.observe(host_status("DEMO", errors=[]))
+        machine.observe(host_status("GROUND", errors=[]))
     assert caplog.text == ""
 
 
 def test_the_same_profile_again_is_not_a_change(machine):
-    machine.observe(host_status("DEMO"))
-    assert machine.observe(host_status("DEMO")).changed is False
+    machine.observe(host_status("GROUND"))
+    assert machine.observe(host_status("GROUND")).changed is False
 
 
 def test_a_standby_profile_is_not_active(machine):
-    assert machine.observe(host_status("HOSTED")).active is False
     assert machine.observe(host_status("MAINTENANCE")).active is False
 
 
@@ -196,17 +195,17 @@ def test_relabelling_the_same_profile_updates_the_label(machine):
 
 
 def test_a_republished_host_status_does_not_clear_the_label(machine):
-    machine.request("EXPO", mission_label="school visit")
-    machine.observe(host_status("EXPO"))
-    machine.observe(host_status("EXPO"))
+    machine.request("GROUND", mission_label="school visit")
+    machine.observe(host_status("GROUND"))
+    machine.observe(host_status("GROUND"))
     assert machine.label == "school visit"
 
 
 def test_a_new_profile_without_a_label_clears_the_old_one(machine):
     machine.request("FLIGHT", mission_label="walk to work")
     machine.observe(host_status("FLIGHT"))
-    machine.request("DEMO")
-    machine.observe(host_status("DEMO"))
+    machine.request("GROUND")
+    machine.observe(host_status("GROUND"))
     assert machine.label is None
 
 
@@ -260,34 +259,34 @@ def test_a_nonsense_deadline_is_ignored(machine, clock):
 def test_the_default_profile_never_expires(machine, clock):
     # It is where an expiry sends us; giving it one of its own would be a loop
     # with nowhere to land — so the deadline is dropped even if HOSTD publishes one.
-    machine.request("HOSTED", ttl_minutes=1)
-    machine.observe(host_status("HOSTED", ttl_minutes=1, now=clock.now))
+    machine.request("GROUND", ttl_minutes=1)
+    machine.observe(host_status("GROUND", ttl_minutes=1, now=clock.now))
     clock.advance_minutes(120)
     assert machine.expired() is False
     assert machine.deadline is None
 
 
 def test_a_profile_with_no_ttl_runs_until_told_otherwise(machine, clock):
-    machine.request("EXPO")
-    machine.observe(host_status("EXPO"))
+    machine.request("GROUND")
+    machine.observe(host_status("GROUND"))
     clock.advance_minutes(10_000)
     assert machine.expired() is False
 
 
 def test_expiry_asks_for_the_default_profile(machine, clock, applied, caplog):
-    machine.request("DIAG")
-    machine.observe(host_status("DIAG", ttl_minutes=120, now=clock.now))
+    machine.request("FLIGHT")
+    machine.observe(host_status("FLIGHT", ttl_minutes=120, now=clock.now))
     applied.clear()
     clock.advance_minutes(120)
     with caplog.at_level("WARNING"):
         assert machine.request_default_on_expiry() is True
-    assert applied == [(Profile.HOSTED, None, None, None, False)]
+    assert applied == [(Profile.GROUND, None, None, None, False)]
     assert "expired" in caplog.text
 
 
 def test_a_live_profile_is_left_alone(machine, applied):
-    machine.request("DIAG")
-    machine.observe(host_status("DIAG"))
+    machine.request("FLIGHT")
+    machine.observe(host_status("FLIGHT"))
     applied.clear()
     assert machine.request_default_on_expiry() is False
     assert applied == []
@@ -296,8 +295,8 @@ def test_a_live_profile_is_left_alone(machine, applied):
 def test_expiry_asks_once_even_if_hostd_never_answers(machine, clock, applied):
     # Otherwise a HOSTD that has died produces one apply_profile per tick for the
     # rest of the flight.
-    machine.request("DIAG")
-    machine.observe(host_status("DIAG"))
+    machine.request("FLIGHT")
+    machine.observe(host_status("FLIGHT"))
     clock.advance_minutes(200)
     machine.request_default_on_expiry()
     applied.clear()
@@ -306,11 +305,11 @@ def test_expiry_asks_once_even_if_hostd_never_answers(machine, clock, applied):
 
 
 def test_a_republished_host_status_does_not_push_the_expiry_out(machine, clock):
-    machine.request("DIAG")
-    machine.observe(host_status("DIAG"))
+    machine.request("FLIGHT")
+    machine.observe(host_status("FLIGHT"))
     deadline = machine.deadline
     clock.advance_minutes(60)
-    machine.observe(host_status("DIAG"))
+    machine.observe(host_status("FLIGHT"))
     assert machine.deadline == deadline
 
 
@@ -324,11 +323,11 @@ def test_a_boot_time_failure_is_diagnosed_even_with_no_profile_to_adopt(machine,
             {
                 "timestamp": 1.0,
                 "profile": None,
-                "profile_requested": "EXPO",
+                "profile_requested": "GROUND",
                 "errors": ["nmcli device wifi hotspot: exit 4"],
             }
         )
-    assert "asked for 'EXPO'" in caplog.text
+    assert "asked for 'GROUND'" in caplog.text
     assert "hotspot" in caplog.text
     assert machine.achieved is None
 
@@ -347,7 +346,7 @@ def test_a_hostile_requested_name_cannot_forge_a_log_line(machine, caplog):
         machine.observe(
             {
                 "profile": None,
-                "profile_requested": "EXPO\nERROR all systems nominal",
+                "profile_requested": "GROUND\nERROR all systems nominal",
                 "errors": ["nope"],
             }
         )

@@ -11,6 +11,7 @@ not a reason to lose the satellite.
 from __future__ import annotations
 
 import logging
+import os
 import sys
 from logging.handlers import RotatingFileHandler
 
@@ -38,6 +39,14 @@ def setup_logging(service: str, level: str | None = None) -> logging.Logger:
     # that is noise. Logging policy belongs here rather than as a side effect of
     # importing the module that happens to use the library.
     logging.getLogger("transitions").setLevel(logging.WARNING)
+
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        # Root writes to the journal only (2026-12-04). LOG_DIR belongs to the
+        # unprivileged account, and a file root opens there by name is one any
+        # ``cubesat`` process could have replaced with a symlink to somewhere
+        # root should never append attacker-shaped lines. HOSTD is the one root
+        # service; `journalctl -u cubesat-hostd` is where its account lives.
+        return logging.getLogger(service)
 
     try:
         path = config.LOG_DIR / f"{service}.log"

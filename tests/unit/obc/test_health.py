@@ -53,7 +53,7 @@ def test_the_watch_list_follows_the_active_profile(monitor):
 
 
 def test_a_service_the_profile_never_started_is_not_watched(monitor, clock):
-    # Otherwise HOSTED — which runs OBC and EPS and nothing else — would put a
+    # Otherwise MAINTENANCE — which runs OBC and EPS and nothing else — would put a
     # perfectly healthy satellite in SAFE for not running the things it was told
     # not to run.
     monitor.watch(())
@@ -152,7 +152,7 @@ def test_a_goodbye_after_the_window_closes_is_a_fault_again(monitor, clock):
 
 
 def test_restarting_a_service_the_profile_does_not_run_waives_nothing(monitor):
-    # HOSTED watches EPS alone. There is no departure to forgive, and the
+    # MAINTENANCE watches EPS alone. There is no departure to forgive, and the
     # expectation must not be recorded for something nobody is watching.
     monitor.watch(())
     monitor.expect_restart("adcs")
@@ -245,3 +245,18 @@ def test_the_defaults_come_from_the_committed_config(clock):
 
     monitor = HealthMonitor(clock=clock)
     assert monitor.grace == config.HEARTBEAT_INTERVAL_SEC * config.HEARTBEAT_MISS_THRESHOLD
+
+
+def test_a_beat_from_the_old_process_before_its_goodbye_keeps_the_waiver(monitor):
+    # The restart request and the old process's last scheduled heartbeat cross
+    # on the wire. Spending the waiver on that beat would turn the goodbye that
+    # follows it — the very departure OBC asked for — into a fault.
+    monitor.watch(["comms"])
+    monitor.expect_restart("comms")
+    beat(monitor, "comms")  # the old process, still running
+    beat(monitor, "comms", alive=False)  # its goodbye
+    assert monitor.lost() == ()
+
+    beat(monitor, "comms")  # the new process: now the waiver is spent
+    beat(monitor, "comms", alive=False)
+    assert monitor.lost() == ("comms",)

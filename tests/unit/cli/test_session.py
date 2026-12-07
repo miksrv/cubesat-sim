@@ -61,17 +61,17 @@ def test_a_broker_that_accepts_the_socket_and_says_nothing_times_out(fake_client
 
 def test_collect_returns_the_retained_state_it_was_given(session, fake_client):
     fake_client.deliver(TOPICS["obc_status"], {"status": "NOMINAL"})
-    fake_client.deliver(TOPICS["host_status"], {"profile": "DEMO"})
+    fake_client.deliver(TOPICS["host_status"], {"profile": "GROUND"})
 
     seen = session.collect("obc_status", "host_status")
 
     assert seen["obc_status"]["status"] == "NOMINAL"
-    assert seen["host_status"]["profile"] == "DEMO"
+    assert seen["host_status"]["profile"] == "GROUND"
     assert TOPICS["obc_status"] in fake_client.subscribed
 
 
 def test_a_topic_nobody_published_is_absent_rather_than_waited_out(session, fake_client):
-    # PAYLOAD's status does not exist in HOSTED, where the service is not
+    # PAYLOAD's status does not exist in MAINTENANCE, where the service is not
     # running. That is an answer, and the caller renders it as one.
     fake_client.deliver(TOPICS["obc_status"], {"status": "STANDBY"})
     seen = session.collect("obc_status", "payload_status")
@@ -87,11 +87,11 @@ def test_a_malformed_payload_is_dropped_rather_than_half_read(session, fake_clie
 
 
 def test_a_command_carries_a_request_id_that_can_be_quoted(session, fake_client):
-    request_id = session.send("set_profile", profile="DEMO")
+    request_id = session.send("set_profile", profile="GROUND")
 
     published = fake_client.payloads(TOPICS["command"])[-1]
     assert published["command"] == "set_profile"
-    assert published["params"] == {"profile": "DEMO"}
+    assert published["params"] == {"profile": "GROUND"}
     # The same id appears in the satellite's logs, which is how a switch that
     # went wrong is traced afterwards.
     assert published["request_id"] == request_id
@@ -105,8 +105,10 @@ def test_a_command_with_no_parameters_carries_no_params_block(session, fake_clie
 
 def test_await_message_accepts_one_that_already_arrived(session, fake_client):
     # Retained messages land on subscribe, which can be before the caller looks.
-    fake_client.deliver(TOPICS["host_status"], {"profile": "DEMO"})
-    answer = session.await_message("host_status", lambda payload: payload.get("profile") == "DEMO")
+    fake_client.deliver(TOPICS["host_status"], {"profile": "GROUND"})
+    answer = session.await_message(
+        "host_status", lambda payload: payload.get("profile") == "GROUND"
+    )
     assert answer is not None
 
 
@@ -114,11 +116,11 @@ def test_await_message_takes_one_that_arrives_while_it_waits(session, fake_clien
     # The normal case for a profile switch: the confirmation lands seconds after
     # the command, from another thread as far as this code is concerned.
     threading.Timer(
-        0.02, lambda: fake_client.deliver(TOPICS["host_status"], {"profile": "EXPO"})
+        0.02, lambda: fake_client.deliver(TOPICS["host_status"], {"profile": "GROUND"})
     ).start()
 
     answer = session.await_message(
-        "host_status", lambda payload: payload.get("profile") == "EXPO", timeout=2.0
+        "host_status", lambda payload: payload.get("profile") == "GROUND", timeout=2.0
     )
 
     assert answer is not None
@@ -129,7 +131,7 @@ def test_await_message_gives_up_rather_than_hanging(session):
 
 
 def test_await_message_ignores_a_payload_that_does_not_qualify(session, fake_client):
-    fake_client.deliver(TOPICS["host_status"], {"profile_requested": "EXPO"})
+    fake_client.deliver(TOPICS["host_status"], {"profile_requested": "GROUND"})
     answer = session.await_message(
         "host_status", lambda payload: payload.get("profile_requested") == "FLIGHT", timeout=0.01
     )

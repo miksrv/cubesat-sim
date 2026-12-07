@@ -57,7 +57,7 @@ TRANSITIONS: list[dict[str, Any]] = [
     {"trigger": BEGIN_DEPLOY, "source": MissionState.STANDBY, "dest": MissionState.DEPLOY},
     {"trigger": DEPLOY_COMPLETE, "source": MissionState.DEPLOY, "dest": MissionState.NOMINAL},
     # Leaving an active profile, or entering one that asks for no mission.
-    # Reachable from a descended state too: HOSTED after a SAFE is idle, not
+    # Reachable from a descended state too: MAINTENANCE after a SAFE is idle, not
     # faulted, because the profile no longer asks for the subsystems that failed.
     {
         "trigger": STAND_DOWN,

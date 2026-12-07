@@ -64,8 +64,7 @@ went wrong is the last thing to give up.
 **PAYLOAD does not own missions.** DHS does, and PAYLOAD learns the id from the
 retained ``dhs_status``. With no id — DHS not running, or a profile that records
 nothing — a photograph is written to the tmpfs, published as pixels and deleted:
-see ``camera.py``. Nothing reaches the SD card, which is the point in ``DEMO``
-and ``EXPO``.
+see ``camera.py``. Nothing reaches the SD card, which is the point in ``GROUND``.
 """
 
 from __future__ import annotations
@@ -198,8 +197,8 @@ class PayloadService(Service):
     def report_in(self) -> None:
         """A DEPLOY this service survived: republish the evidence it has.
 
-        PAYLOAD publishes status only on change, so a DEMO→EXPO switch — where
-        the profile keeps it running — would otherwise leave DEPLOY with no
+        PAYLOAD publishes status only on change, so a GROUND→FLIGHT switch —
+        where both profiles keep it running — would otherwise leave DEPLOY with no
         fresh message inside its window. Same guard as ``on_connected``: if
         nothing ever answered, the gap stays the honest signal.
         """
@@ -213,7 +212,7 @@ class PayloadService(Service):
         capture still shows it. The cost is that the frame outlives the session
         it was taken in — and HOSTD starts this service as a profile is applied,
         so a start is exactly where one session ends and the next begins. A
-        visitor at an EXPO stand meeting the previous demonstration's photograph
+        visitor at an exhibition stand meeting the previous demonstration's photograph
         as though it were current is the failure this prevents.
 
         An empty payload with the retain flag is how MQTT says "forget this
@@ -296,13 +295,13 @@ class PayloadService(Service):
         ``CameraController.path_for``. An id that is not an integer is treated
         as no mission rather than guessed at.
 
-        The id alone does not name a directory: ``comms.db`` and ``diag.db``
-        each issue mission ids from 1, so a DIAG bench run and a FLIGHT trip can
-        both be mission 3. ``database`` is on this same message, and the root it
-        maps to is taken **with** the id, never separately — that is what makes
-        the two impossible to get out of step, and what stops a bench run's
-        frames landing in a trip's directory. A mission arriving without a
-        database gets the id's own treatment: no mission, rather than a guess.
+        The id alone does not name a directory: two databases would each issue
+        mission ids from 1 — there were two until 2026-12-04, ``comms.db`` and
+        ``diag.db`` — so two missions can share an id. ``database`` is on this same
+        message, and the root it maps to is taken **with** the id, never separately
+        — that is what makes the two impossible to get out of step, and what stops a
+        bench run's frames landing in a trip's directory. A mission arriving without
+        a database gets the id's own treatment: no mission, rather than a guess.
         """
         mission = data.get("mission")
         raw = mission.get("id") if isinstance(mission, dict) else None

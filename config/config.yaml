@@ -23,10 +23,11 @@ heartbeat:
 # at once via power.cadence_scale — the lever exists, and as of 2026-09-01 no
 # profile pulls it: every one of them is 1.0. DIAG used to carry 0.2, and it went
 # when DIAG became a rehearsal of FLIGHT, because a rehearsal at five times the
-# real rate rehearses something else.
+# real rate rehearses something else (DIAG itself was retired on 2026-12-04).
 #
-# A value of 0 means "do not act in this state at all" — used for the radio in
-# SAFE, where the satellite goes quiet rather than slow.
+# A value of 0 means "do not act in this state at all". No row uses it: the
+# radio's SAFE row was 0 until that turned out to be a defect — a SAFE satellite
+# deaf to `recover` — and SAFE now goes slow rather than quiet.
 # A DEPLOY row is not optional for anything OBC waits on. Bring-up gives each
 # subsystem a bounded window to produce its first status message, and without an
 # explicit row a service falls back to 30 s — longer than the window itself, so a
@@ -63,7 +64,7 @@ cadence:
     SAFE: 300
 
   comms:
-    STANDBY: 30          # HOSTED: wake to poll the radio inbox; never beacons
+    STANDBY: 30          # before DEPLOY: wake to poll the radio inbox; never beacons
     DEPLOY: 2            # report in well inside the bring-up window
     NOMINAL: 30
     LOW_POWER: 60
@@ -145,7 +146,7 @@ resume:
 dhs:
   # The floor on how often one attitude sample is recorded. ADCS publishes
   # orientation at 2 Hz in every active profile — no profile scales that any
-  # more, DIAG included (its cadence_scale went back to 1.0 on 2026-09-01, and
+  # more (the retired DIAG's cadence_scale went back to 1.0 on 2026-09-01, and
   # the 10 Hz it used to ask for on a bus clamped to 10 kHz went with it). So
   # 2 Hz is the rate this floor is measured against; without it a mission would
   # write two rows a second to the card for as long as it ran.
@@ -187,7 +188,7 @@ retention:
 dashboard:
   # How many telemetry rows the dashboard keeps in memory for its charts.
   #
-  # This is the history in DEMO and EXPO, which deliberately write nothing to
+  # This is the history in GROUND, which deliberately writes nothing to
   # the card (see profiles.yaml): DHS publishes each assembled row on
   # cubesat/dhs/telemetry and the service keeps the last this many. At the 30 s
   # NOMINAL cadence 720 rows is about six hours — longer than any demonstration,
@@ -195,7 +196,7 @@ dashboard:
   #
   # It is not an archive: it starts empty on every service start and dies with
   # the process. A recorded mission is read from SQLite instead, and while one
-  # is open — FLIGHT and DIAG — /api/telemetry serves that mission rather than
+  # is open — FLIGHT — /api/telemetry serves that mission rather than
   # this ring, because the database survives a restart of the dashboard and the
   # ring does not.
   live_history_rows: 720

@@ -44,7 +44,6 @@ TRACK = [
 def build(service_factory, monkeypatch, tmp_path):
     """A DHS whose databases and photo root are this test's own."""
     monkeypatch.setattr(config, "DB_PATH", tmp_path / "comms.db")
-    monkeypatch.setattr(config, "DIAG_DB_PATH", tmp_path / "diag.db")
     monkeypatch.setattr(config, "PHOTOS_DIR", tmp_path / "photos")
     monkeypatch.setattr(config, "HEARTBEAT_INTERVAL_SEC", 0.01)
     service, client = service_factory(DhsService)

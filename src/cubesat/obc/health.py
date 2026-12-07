@@ -58,6 +58,9 @@ class HealthMonitor:
         self._departed: set[str] = set()
         #: service -> when its waiver expires. See ``expect_restart``.
         self._expected: dict[str, float] = {}
+        #: Waived services whose goodbye has arrived — so the next heartbeat is
+        #: the restarted process and not the old one's last word.
+        self._gone: set[str] = set()
 
     @property
     def grace(self) -> float:
@@ -80,6 +83,7 @@ class HealthMonitor:
         self._last = {svc: self._last.get(svc, now) for svc in wanted}
         self._departed &= wanted
         self._expected = {svc: due for svc, due in self._expected.items() if svc in wanted}
+        self._gone &= wanted
         self.log.info("watching %s", ", ".join(sorted(wanted)))
 
     def expect_restart(self, service: str) -> None:
@@ -104,6 +108,7 @@ class HealthMonitor:
             return
         now = self._clock()
         self._expected[service] = now + self.grace
+        self._gone.discard(service)
         self._departed.discard(service)
         self._last[service] = now
         self.log.info("expecting %s to depart and come back", service)
@@ -115,6 +120,7 @@ class HealthMonitor:
             return
         if payload.get("alive") is False:
             if self._waived(service):
+                self._gone.add(service)
                 self.log.info("%s is gone as requested; waiting for it to come back", service)
                 return
             if service not in self._departed:
@@ -124,9 +130,17 @@ class HealthMonitor:
         # A heartbeat after a goodbye means the service was restarted. Clearing
         # the flag lets it be healthy again; the mission state stays in SAFE
         # until something decides otherwise, which is not this module's call.
-        # The waiver goes too: it covered one restart, not every future one.
+        # The waiver goes too: it covered one restart, not every future one —
+        # but only once the restart has actually happened. A routine heartbeat
+        # from the *old* process, sent between OBC relaying the restart and
+        # systemd delivering SIGTERM, is not the service coming back, and
+        # clearing the waiver on it left the goodbye that followed unwaived:
+        # the 2026-09-01 SAFE latch again, at the odds of the relay latency
+        # against the heartbeat interval (found in review, 2026-12-04).
         self._departed.discard(service)
-        self._expected.pop(service, None)
+        if service in self._gone:
+            self._gone.discard(service)
+            self._expected.pop(service, None)
         self._last[service] = self._clock()
 
     def _waived(self, service: str) -> bool:
@@ -139,6 +153,7 @@ class HealthMonitor:
         # The window closed without the service ever coming back. Drop the
         # waiver so the goodbye is read for what it now is.
         del self._expected[service]
+        self._gone.discard(service)
         return False
 
     def lost(self) -> tuple[str, ...]:

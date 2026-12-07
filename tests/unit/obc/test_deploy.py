@@ -54,7 +54,7 @@ def satisfy(test, *services):
 
 def test_the_sweep_covers_exactly_what_the_profile_asked_for(spec_for, clock):
     bus = FakeBus()
-    test = check(spec_for(Profile.EXPO), bus, clock)
+    test = check(spec_for(Profile.GROUND), bus, clock)
     test.begin()
     # EPS's gauge plus ADCS's two devices plus PAYLOAD's sensor. DHS and COMMS
     # own nothing on the bus.
@@ -65,7 +65,7 @@ def test_a_profile_with_no_mission_services_still_sweeps_the_fuel_gauge(spec_for
     # EPS runs in every profile: a satellite that cannot see its own battery
     # cannot protect its filesystem.
     bus = FakeBus()
-    test = check(spec_for(Profile.HOSTED), bus, clock)
+    test = check(spec_for(Profile.MAINTENANCE), bus, clock)
     test.begin()
     assert bus.probed == [0x36]
 
@@ -73,7 +73,7 @@ def test_a_profile_with_no_mission_services_still_sweeps_the_fuel_gauge(spec_for
 def test_a_profile_that_runs_no_payload_is_not_failed_for_its_sensor(spec_for, clock):
     # The sweep follows the profile's service list, not the whole address map, so
     # a profile with no mission services passes on the fuel gauge alone.
-    # MAINTENANCE is the one such profile left: even HOSTED runs COMMS now.
+    # MAINTENANCE is the one such profile left.
     bus = FakeBus(present=(0x36,))
     test = check(spec_for(Profile.MAINTENANCE), bus, clock)
     test.begin()
@@ -84,7 +84,7 @@ def test_eps_is_swept_but_not_waited_for(spec_for, clock):
     # EPS has been up since boot and is in no profile's service list; the 0x36
     # probe already proves the gauge answers, and its cadence during DEPLOY is
     # longer than the window. Its liveness is the health monitor's business.
-    test = check(spec_for(Profile.DEMO), FakeBus(), clock)
+    test = check(spec_for(Profile.GROUND), FakeBus(), clock)
     test.begin()
     assert 0x36 in test.expected_addresses
     assert "eps" not in test.awaited_services
@@ -96,7 +96,7 @@ def test_a_silent_address_fails_the_bring_up_only_when_the_window_closes(spec_fo
     # stops ACKing its own address for ~650 ms during ADCS's soft reset, which
     # is exactly when the one-shot sweep hit it on the bench.
     bus = FakeBus(present=(0x36, 0x22, 0x20))  # the BNO055 is not answering
-    test = check(spec_for(Profile.EXPO), bus, clock)
+    test = check(spec_for(Profile.GROUND), bus, clock)
     with caplog.at_level("WARNING"):
         test.begin()
     assert "0x28" in caplog.text
@@ -109,7 +109,7 @@ def test_a_silent_address_fails_the_bring_up_only_when_the_window_closes(spec_fo
 def test_an_address_that_answers_on_a_re_probe_passes(spec_for, clock):
     # The reset-window case above, played to its healthy ending.
     bus = FakeBus(present=(0x36, 0x22, 0x20))
-    test = check(spec_for(Profile.DEMO), bus, clock)
+    test = check(spec_for(Profile.GROUND), bus, clock)
     test.begin()
     satisfy(test, "adcs", "payload", "dhs", "comms")
     assert test.evaluate() is Outcome.PENDING
@@ -124,7 +124,7 @@ def test_a_re_probe_is_rationed_to_spare_the_bus(spec_for, clock):
     # Four processes share one 10 kHz bus; evaluate() may be called on every
     # message, and each probe costs tens of milliseconds under the shared lock.
     bus = FakeBus(present=(0x36, 0x22, 0x20))
-    test = check(spec_for(Profile.DEMO), bus, clock)
+    test = check(spec_for(Profile.GROUND), bus, clock)
     test.begin()
     probes = len(bus.probed)
     for _ in range(50):
@@ -137,7 +137,7 @@ def test_a_re_probe_is_rationed_to_spare_the_bus(spec_for, clock):
 
 def test_a_missing_address_fails_even_once_everyone_has_reported(spec_for, clock):
     bus = FakeBus(present=(0x36,))
-    test = check(spec_for(Profile.DEMO), bus, clock)
+    test = check(spec_for(Profile.GROUND), bus, clock)
     test.begin()
     satisfy(test, "adcs", "payload", "dhs", "comms")
     clock.advance(deploy.DEPLOY_TIMEOUT_SEC + 1)
@@ -145,7 +145,7 @@ def test_a_missing_address_fails_even_once_everyone_has_reported(spec_for, clock
 
 
 def test_there_is_no_verdict_before_the_sweep_has_run(spec_for, clock):
-    test = check(spec_for(Profile.HOSTED), FakeBus(), clock)
+    test = check(spec_for(Profile.MAINTENANCE), FakeBus(), clock)
     assert test.evaluate() is Outcome.PENDING
 
 
@@ -161,7 +161,7 @@ def test_with_no_bus_the_sweep_is_skipped_rather_than_failed(spec_for, clock, mo
     # address would read as absent there, which would put a healthy simulation
     # in SAFE.
     monkeypatch.setattr(config, "MOCK_HARDWARE", True)
-    test = DeploySelfTest(spec_for(Profile.DEMO), clock=clock)
+    test = DeploySelfTest(spec_for(Profile.GROUND), clock=clock)
     test.begin()
     assert test.missing_addresses == []
 
@@ -179,16 +179,16 @@ def test_on_real_hardware_the_shared_bus_is_used(spec_for, monkeypatch):
 
 
 def test_it_waits_for_every_service_the_profile_started(spec_for, clock):
-    test = check(spec_for(Profile.DEMO), FakeBus(), clock)
+    test = check(spec_for(Profile.GROUND), FakeBus(), clock)
     test.begin()
     assert test.silent == ("adcs", "comms", "dhs", "payload")
     assert test.evaluate() is Outcome.PENDING
 
 
 def test_the_last_report_completes_the_bring_up(spec_for, clock):
-    # DIAG runs all four services: the radio's presence is part of the bench
+    # FLIGHT runs all four services: the radio's presence is part of the
     # evidence, so bring-up is not complete until COMMS reports in too.
-    test = check(spec_for(Profile.DIAG), FakeBus(), clock)
+    test = check(spec_for(Profile.FLIGHT), FakeBus(), clock)
     test.begin()
     satisfy(test, "adcs", "payload", "dhs")
     assert test.evaluate() is Outcome.PENDING
@@ -197,7 +197,7 @@ def test_the_last_report_completes_the_bring_up(spec_for, clock):
 
 
 def test_a_service_that_never_reports_fails_when_the_timeout_runs_out(spec_for, clock):
-    test = check(spec_for(Profile.DEMO), FakeBus(), clock)
+    test = check(spec_for(Profile.GROUND), FakeBus(), clock)
     test.begin()
     satisfy(test, "adcs", "payload", "dhs")
     clock.advance(deploy.DEPLOY_TIMEOUT_SEC - 1)
@@ -208,16 +208,16 @@ def test_a_service_that_never_reports_fails_when_the_timeout_runs_out(spec_for, 
 
 
 def test_a_report_from_something_this_profile_never_started_is_ignored(spec_for, clock):
-    # DIAG has no comms. A radio reporting in anyway must not count for anything,
-    # and must certainly not be missed when it stops.
-    test = check(spec_for(Profile.DIAG), FakeBus(), clock)
+    # Nothing in any profile is called "dashboard" for DEPLOY. A report from it
+    # must not count for anything, and must certainly not be missed when it stops.
+    test = check(spec_for(Profile.FLIGHT), FakeBus(), clock)
     test.begin()
-    satisfy(test, "comms", "dashboard")
-    assert test.silent == ("adcs", "dhs", "payload")
+    satisfy(test, "dashboard")
+    assert test.silent == ("adcs", "comms", "dhs", "payload")
 
 
 def test_a_repeated_report_is_logged_once(spec_for, clock, caplog):
-    test = check(spec_for(Profile.DEMO), FakeBus(), clock)
+    test = check(spec_for(Profile.GROUND), FakeBus(), clock)
     test.begin()
     with caplog.at_level("INFO"):
         satisfy(test, "adcs", "adcs", "adcs")
@@ -250,9 +250,9 @@ def test_every_awaited_service_has_a_status_topic_to_be_heard_on():
 
 
 def test_an_indoor_run_with_no_fix_still_passes(spec_for, clock, caplog):
-    # DEMO and EXPO run indoors, where a fix never arrives. Failing on it would
+    # GROUND runs indoors, where a fix never arrives. Failing on it would
     # send every indoor demonstration to SAFE.
-    test = check(spec_for(Profile.EXPO), FakeBus(), clock)
+    test = check(spec_for(Profile.GROUND), FakeBus(), clock)
     test.begin()
     satisfy(test, "adcs", "payload", "dhs", "comms")
     test.note_gnss(False)
@@ -263,7 +263,7 @@ def test_an_indoor_run_with_no_fix_still_passes(spec_for, clock, caplog):
 
 
 def test_a_fix_that_never_arrived_at_all_is_reported_the_same_way(spec_for, clock, caplog):
-    test = check(spec_for(Profile.EXPO), FakeBus(), clock)
+    test = check(spec_for(Profile.GROUND), FakeBus(), clock)
     test.begin()
     assert test.gnss_fix is None
     with caplog.at_level("INFO"):

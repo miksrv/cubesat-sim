@@ -13,21 +13,20 @@ meant losing the recorder — so the two are separate processes, and COMMS
 persists nothing.
 
 **Whether a row may be written is the profile's decision; how often is the
-state's.** ``Persistence.MISSION_DB`` writes to ``comms.db`` and ``DIAG_DB`` to
-``diag.db``; the cadence table turns 30 s in ``NOMINAL`` into 300 s in
-``LOW_POWER``. The pre-rewrite gate — write only while the mission state was
-``SCIENCE``, a state since removed — is deliberately gone, and it is worth
-remembering why: keeping it would mean ``FLIGHT``, the profile whose entire
-purpose is recording a track, recorded nothing unless somebody remembered to
-send a command before leaving the house.
+state's.** ``Persistence.MISSION_DB`` writes to ``comms.db``; the cadence table
+turns 30 s in ``NOMINAL`` into 300 s in ``LOW_POWER``. The pre-rewrite gate —
+write only while the mission state was ``SCIENCE``, a state since removed — is
+deliberately gone, and it is worth remembering why: keeping it would mean
+``FLIGHT``, the profile whose entire purpose is recording a track, recorded
+nothing unless somebody remembered to send a command before leaving the house.
 
 **The row is assembled and published whether or not it is written**, on
-``cubesat/dhs/telemetry``. Since 2026-09-01 only ``FLIGHT`` and ``DIAG`` persist
-(Q7): a demonstration on a desk has no track worth a card write, while the
-dashboard those two profiles exist to show still needs a history for its charts
-and the host's own CPU, RAM and disk for its status panel — and this row is the
-only thing that carries the latter anywhere. So DHS runs in ``DEMO`` and
-``EXPO`` as the assembler it always was, and DASHBOARD keeps a bounded ring of
+``cubesat/dhs/telemetry``. Since 2026-09-01 only ``FLIGHT`` persists (Q7): a
+demonstration on a desk has no track worth a card write, while the dashboard
+``GROUND`` exists to show still needs a history for its charts and the host's
+own CPU, RAM and disk for its status panel — and this row is the only thing that
+carries the latter anywhere. So DHS runs in ``GROUND`` as the assembler it
+always was, and DASHBOARD keeps a bounded ring of
 these messages in memory instead of reading them back off the card.
 
 **Missions are opened and closed here, and recovered here.** A mission opens
@@ -99,20 +98,26 @@ DELETE_MISSION = "delete_mission"
 #: error.
 HANDLED = frozenset({DELETE_MISSION})
 
-#: The one profile where ``delete_mission`` is refused.
+#: The network modes in which ``delete_mission`` is permitted.
 #:
 #: Command authentication is still deferred (D4), and the argument that deferred
-#: it was that the worst an uninvited visitor can do is ``set_profile HOSTED``,
-#: which disconnects them too. Erasing somebody's recorded flight is not in that
-#: class, and ``EXPO`` is the profile where the satellite is its own open access
-#: point with an audience on it. Everywhere else there is an operator at the
-#: keyboard.
+#: it was that the worst an uninvited visitor can do is change the profile, which
+#: disconnects them too. Erasing somebody's recorded flight is not in that class,
+#: and an access point is where the satellite has an audience on its own open
+#: network. On a home network, or with the radio off, there is an operator at
+#: the keyboard.
 #:
-#: The fence has to be here rather than in the broker's ACL, and that is the
-#: whole reason it is expressed as a profile: ``acl.conf`` cannot see which
-#: profile is applied, so a profile-dependent restriction is not something it can
-#: express at all.
-DELETE_FORBIDDEN_IN = frozenset({Profile.EXPO})
+#: It was a profile until 2026-12-04 (``EXPO``). ``GROUND`` raises its access
+#: point by itself when no saved network answers, so the profile no longer says
+#: who is on the network and the fact has to be read where it is decided:
+#: ``host_status.network.mode``. An allowlist, so an ``unknown`` mode — nmcli
+#: failed half-way — and a satellite whose HOSTD has not reported yet both
+#: refuse, which is the direction a fence on erasing data should fail in.
+#:
+#: The fence has to be here rather than in the broker's ACL: ``acl.conf`` cannot
+#: see which network is up, so a network-dependent restriction is not something
+#: it can express at all.
+DELETE_PERMITTED_ON = frozenset({"client", "off"})
 
 
 class DhsService(Service):
@@ -158,6 +163,9 @@ class DhsService(Service):
         #: by trying again in 30 seconds, and the log would fill with the
         #: attempts.
         self._db_refused: Path | None = None
+        #: ``host_status.network.mode`` as last reported — the fact the delete
+        #: fence reads. None until HOSTD has said anything.
+        self._network_mode: str | None = None
 
         self._mission: Mission | None = None
         self._mission_rows = 0
@@ -209,6 +217,17 @@ class DhsService(Service):
             self._reconcile()
             self._publish_status()
 
+    def report_in(self) -> None:
+        """DEPLOY began while this service kept running: say so now.
+
+        DHS survives a switch between two profiles that both run it, and its
+        status used to go out only on its own tick — up to a NOMINAL 30 s away
+        against a 20 s DEPLOY window, which failed a healthy recorder roughly
+        one switch in three (found in review, 2026-12-04).
+        """
+        with self._lock:
+            self._publish_status()
+
     def tick(self) -> None:
         with self._lock:
             self._reconcile()
@@ -251,8 +270,8 @@ class DhsService(Service):
             persistence = Persistence.NONE if raw is None else Persistence(raw)
         except ValueError:
             # Conservative direction: an unrecognised value means DHS does not
-            # know which database this profile intends, and inventing one is how
-            # a DIAG bench run ends up interleaved with a real trip.
+            # know what this profile intends, and recording into the mission
+            # database on a guess is how a desk session ends up beside a trip.
             self.log.warning("unknown persistence in obc_status: %r; recording nothing", raw)
             persistence = Persistence.NONE
         self._persistence = persistence
@@ -271,6 +290,9 @@ class DhsService(Service):
         reports the new profile first: a mission is a continuous run of *one*
         profile, and closing it at the earliest evidence keeps that true.
         """
+        network = data.get("network")
+        mode = network.get("mode") if isinstance(network, dict) else None
+        self._network_mode = mode if isinstance(mode, str) else None
         achieved = data.get("profile")
         if self._mission is None or not isinstance(achieved, str):
             return
@@ -315,8 +337,8 @@ class DhsService(Service):
         Four things can refuse it, and each answers on ``dhs_status`` rather than
         failing silently — whoever pressed the button is waiting:
 
-        * **``EXPO``.** The public access point, where deletion is not an
-          uninvited visitor's to perform. See ``DELETE_FORBIDDEN_IN``.
+        * **An access point.** The satellite's own open network, where deletion
+          is not an uninvited visitor's to perform. See ``DELETE_PERMITTED_ON``.
         * **The open mission.** Deleting the session currently being recorded
           would leave the recorder writing rows against a mission row that is no
           longer there, and the operator can simply end it first.
@@ -338,12 +360,15 @@ class DhsService(Service):
         if mission_id is None:
             self._report_delete(request_id, None, error="delete_mission needs a mission_id")
             return
-        profile = self.profile
-        if profile is not None and profile in DELETE_FORBIDDEN_IN:
+        if self._network_mode not in DELETE_PERMITTED_ON:
             self._report_delete(
                 request_id,
                 mission_id,
-                error=f"deleting a mission is not permitted in {profile.value}",
+                error=(
+                    "deleting a mission is not permitted while the access point is up"
+                    if self._network_mode == "ap"
+                    else "deleting a mission needs a known network; HOSTD has not reported one"
+                ),
             )
             return
         if self._mission is not None and self._mission.id == mission_id:
@@ -365,7 +390,7 @@ class DhsService(Service):
                 error=f"there is no {target.name}; nothing has been recorded",
             )
             return
-        # Opened for this one command and closed again: outside FLIGHT and DIAG
+        # Opened for this one command and closed again: outside FLIGHT
         # the recorder holds no database at all, and it should not start holding
         # one because somebody tidied their archive.
         try:
@@ -539,8 +564,6 @@ class DhsService(Service):
     def _desired_db_path(self) -> Path | None:
         if self._persistence is Persistence.MISSION_DB:
             return config.DB_PATH
-        if self._persistence is Persistence.DIAG_DB:
-            return config.DIAG_DB_PATH
         return None
 
     def _ensure_database(self) -> MissionStore | None:
@@ -579,11 +602,10 @@ class DhsService(Service):
             self.log.exception("orphan recovery failed on %s", self._db_path)
             return
         if recovered:
-            # Named with its file, because recovery runs when a database is
-            # opened rather than once at startup: an interrupted DIAG session
-            # sits unrecovered in diag.db until the next DIAG run, and this line
-            # is where that delay becomes visible to whoever is reading the log
-            # instead of being a fact only the design knows.
+            # Recovery runs when the database is opened rather than once at
+            # startup: an interrupted trip sits unrecovered until the next
+            # FLIGHT, and this line is where that delay becomes visible to
+            # whoever is reading the log.
             self.log.info(
                 "recovered %d interrupted mission(s) in %s: %s",
                 len(recovered),
@@ -647,7 +669,7 @@ class DhsService(Service):
 
         The mission id is stamped here, as for attitude: an event belongs to
         the mission that was open when the radio transacted. Traffic outside a
-        mission — a HOSTED desk listening — is deliberately not recorded: the
+        mission — a GROUND desk listening — is deliberately not recorded: the
         table answers "what did the radio do on this trip", and rows belonging
         to no trip would be unreachable by the only question anyone asks it.
         """
@@ -679,7 +701,7 @@ class DhsService(Service):
 
         Assembly and publication are unconditional; only the write is gated.
         Those used to be one step, because every profile that ran DHS also
-        recorded — and then ``DEMO`` and ``EXPO`` stopped recording (Q7, decided
+        recorded — and then the desk profiles stopped recording (Q7, decided
         2026-09-01) while keeping the dashboard, whose charts are drawn from
         exactly this row.
 
@@ -744,10 +766,9 @@ class DhsService(Service):
             self._conn,
             self.log,
             days=config.DHS_RETENTION_DAYS,
-            # The root belongs to the database being purged, not to the service:
-            # both databases number their missions from 1, so comms.db's horizon
-            # naming photos/ and diag.db's naming photos-diag/ is what keeps a
-            # DIAG bench run from ageing out a trip's photographs.
+            # The root belongs to the database being purged, not to the service
+            # (config.photos_root_for): one database today, and a second one
+            # would number its missions from 1 as well.
             photos_root=config.photos_root_for(self._db_path),
             purge_photos=config.DHS_PURGE_PHOTOS,
         )

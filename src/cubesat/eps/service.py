@@ -19,8 +19,8 @@ percentage on the wire is derived from the voltage instead, which is why there i
 one slope here and not two — a slope over a derived percentage would be the
 voltage slope with extra steps.
 
-EPS runs in **every** profile, including HOSTED where there is no mission at
-all. It is the only source of the telemetry that drives LOW_POWER, SAFE and
+EPS runs in **every** profile, including MAINTENANCE where there is no
+mission at all. It is the only source of the telemetry that drives LOW_POWER, SAFE and
 CRITICAL, and a satellite that cannot see its own battery cannot protect its
 own filesystem.
 """

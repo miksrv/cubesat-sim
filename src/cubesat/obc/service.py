@@ -50,8 +50,23 @@ CRITICAL_FLUSH_GRACE_SEC = 10.0
 
 #: Asked of HOSTD on entering LOW_POWER. The way back out is the active profile's
 #: own ``power.governor``, never a second hardcoded name here — FLIGHT already
-#: runs `powersave` nominally, and DIAG deliberately runs `performance`.
+#: runs `powersave` nominally, and a profile may as well run `performance`.
 LOW_POWER_GOVERNOR = "powersave"
+
+#: How long a ground ``reboot`` waits before OBC asks HOSTD for it. Long enough
+#: for COMMS to transmit its answer — it schedules a ``reboot`` reply with no
+#: delay, in the same wake that relayed the command, and a 240-byte Meshtastic
+#: packet is on the air in well under a second at MEDIUM_FAST — and long enough
+#: for a dashboard to show the command was accepted. Short enough that whoever
+#: sent it is still watching. A reboot that took the answer down with it would
+#: be indistinguishable, from a phone in a field, from a command that never
+#: arrived.
+REBOOT_DELAY_SEC = 15.0
+
+#: How old an ``eps_status`` may be and still count as this boot's evidence of
+#: mains for a resume. Generous against EPS' slowest cadence, short against a
+#: reset: a retained reading older than this was measured by the run that died.
+EPS_EVIDENCE_MAX_AGE_SEC = 90.0
 
 #: Which service a status message is evidence for during DEPLOY. Built from the
 #: table in deploy.py so the two cannot drift apart.
@@ -126,6 +141,11 @@ class ObcService(Service):
         self._governor_lowered = False
         self._flushed = threading.Event()
         self._flush_thread: threading.Thread | None = None
+        #: A ground ``reboot`` waiting out ``REBOOT_DELAY_SEC``. One at a time: a
+        #: second request while one is pending changes nothing.
+        self._reboot_timer: threading.Timer | None = None
+        #: The last eps_status seen, for a resume weighed after it arrived.
+        self._last_eps: dict[str, Any] | None = None
         #: The trip a reset interrupted, waiting on a mains reading to confirm
         #: it — see resume.py. None once the question has been answered, one way
         #: or the other, so the whole rule runs at most once per boot.
@@ -198,6 +218,8 @@ class ObcService(Service):
             self._enter_safe("ground command", latch=True)
         elif command.name == commands.RESTART_SERVICE:
             self._restart_service(command)
+        elif command.name == commands.REBOOT:
+            self._reboot(command)
         else:
             self._recover()
 
@@ -251,7 +273,46 @@ class ObcService(Service):
             params={"service": request.service},
         )
 
+    def _reboot(self, command: commands.Command) -> None:
+        """Ask HOSTD to restart the host, ``REBOOT_DELAY_SEC`` from now.
+
+        No fence, and that is chosen: whoever can send this can already send
+        ``profile flight``, which takes the Wi-Fi away for ten hours — a reboot
+        is the gentler of the two, because every boot lands in ``GROUND``. What
+        makes it land there rather than resume a ``FLIGHT`` is HOSTD noting the
+        reboot in ``last-profile`` before carrying it out (``resume.py``,
+        condition 6). Missions need nothing from here: systemd stops DHS on the
+        way down, and DHS closes its mission as ``shutdown``.
+        """
+        if self._reboot_timer is not None:
+            self.log.info("reboot already pending; ignoring a second request")
+            return
+        self.log.warning(
+            "reboot requested (request_id=%s); asking HOSTD in %.0fs",
+            command.request_id,
+            REBOOT_DELAY_SEC,
+        )
+        timer = threading.Timer(REBOOT_DELAY_SEC, self._relay_reboot, args=(command.request_id,))
+        timer.daemon = True
+        self._reboot_timer = timer
+        timer.start()
+
+    def _relay_reboot(self, request_id: str | None) -> None:
+        self.log.warning("relaying reboot to HOSTD")
+        self.publish(
+            "host_command",
+            qos=1,
+            action="reboot",
+            request_id=request_id,
+            params={"reason": "ground command"},
+        )
+
     def _on_eps_status(self, data: dict[str, Any]) -> None:
+        # Kept for the resume rule: the retained eps_status usually reaches OBC
+        # before host_status does, when no candidate exists yet to weigh it
+        # against — and waiting for the *next* one could take a whole STANDBY
+        # cadence, as long as the evidence timeout itself.
+        self._last_eps = data
         self._resume_on_evidence(data)
         reading = power_policy.reading_from(data)
         if reading is None:
@@ -354,10 +415,12 @@ class ObcService(Service):
         ``_resume_on_evidence``.
 
         Runs at most once per boot: the first ``host_status`` that says ``boot``
-        answers the question, and any answer — including a refusal — closes it.
-        A retained ``host_status`` that still says ``boot`` after an OBC restart
-        therefore re-asks it, which is right: nothing has been decided by
-        anybody in between, and the same evidence gives the same answer.
+        answers the question, and any answer — including a refusal — closes it,
+        on HOSTD's side as well (``boot_settled``). Only an OBC restarted before
+        it reached a verdict re-asks it. One restarted after would otherwise
+        have weighed a mains reading taken hours later — a satellite unplugged
+        at a desk, then `systemctl restart cubesat@obc` — and resumed a trip
+        that had been over since the morning (found in review, 2026-12-04).
         """
         if self._boot_report is not None or self._resume is not None:
             return
@@ -379,6 +442,22 @@ class ObcService(Service):
             "%s was interrupted; waiting for EPS to say whether there is mains",
             verdict.candidate.profile.value,
         )
+        if self._last_eps is not None and self._fresh(self._last_eps):
+            self._resume_on_evidence(self._last_eps)
+
+    def _fresh(self, data: dict[str, Any]) -> bool:
+        """Whether an ``eps_status`` was measured in this boot rather than before it.
+
+        mosquitto may persist retained messages across its own restart, so the
+        one already held can describe the moment before the reset — a pack
+        unplugged at the start of a trip, say — and a resume taken on that
+        would be a resume taken on the past. Its own timestamp decides, against
+        the RTC-backed wall clock.
+        """
+        stamp = data.get("timestamp")
+        if isinstance(stamp, bool) or not isinstance(stamp, (int, float)):
+            return False
+        return 0.0 <= self._wall_clock() - stamp <= EPS_EVIDENCE_MAX_AGE_SEC
 
     def _resume_on_evidence(self, data: dict[str, Any]) -> None:
         """The mains reading arrives: resume, or say why not.
@@ -499,6 +578,13 @@ class ObcService(Service):
             "reason": verdict.reason,
         }
         self._publish_status()
+        if not verdict.resumed:
+            # The question is answered for this boot: tell HOSTD, so the boot
+            # stops being one (an OBC restarted later must not re-ask it on
+            # hours-old evidence) and so last-profile can finally record the
+            # run in progress. A resume needs no message — the apply it asks
+            # for is a non-boot apply, which settles both by itself.
+            self.publish("host_command", qos=1, action="boot_settled")
 
     def _apply_profile_update(self, update: ProfileUpdate) -> None:
         # Every service derives its poll interval from this, so it has to follow
@@ -591,10 +677,10 @@ class ObcService(Service):
         spec = self.profile_machine.spec
         if spec is not None and spec.mission is not MissionMode.ACTIVE:
             # Recovered inside a profile that asks for no mission is idle, not
-            # flying: a HOSTED satellite brought out of SAFE must land in
-            # STANDBY — NOMINAL there would beacon every minute on a desk that
-            # asked for silence (bench-found 2026-08-28, the first `recover`
-            # ever sent to the hardware).
+            # flying: a MAINTENANCE satellite brought out of SAFE must land in
+            # STANDBY — NOMINAL there would claim subsystems the profile has
+            # stopped (bench-found 2026-08-28 in the old idle HOSTED profile,
+            # the first `recover` ever sent to the hardware).
             self.mission.fire(mission_machine.STAND_DOWN)
             return
         self.mission.fire(mission_machine.RECOVER)
@@ -679,7 +765,7 @@ class ObcService(Service):
         ``subsystems`` is OBC's own health verdict, published so the ground can
         tell "off because the profile never started it" from "expected and
         silent" — without it a dashboard has to guess, and both guesses are
-        wrong somewhere: FAIL on a service HOSTED never launched, or a grey
+        wrong somewhere: FAIL on a service MAINTENANCE never launched, or a grey
         shrug on a service that died. ``lost`` is empty while a profile switch
         is settling, for the same reason _check_health suppresses the verdict
         then: a goodbye arriving mid-switch is the switch, not a fault.

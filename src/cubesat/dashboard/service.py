@@ -13,9 +13,9 @@ step with ``topics.py``. What is left for HTTP is what the broker cannot answer:
 a *history*, and the host's own CPU, RAM and disk, which appear in no status
 message at all.
 
-**Since 2026-09-01 that history has two homes** (Q7: only ``FLIGHT`` and ``DIAG``
-record). While a mission is open it is on the card, and ``/api/telemetry``
-reads that mission back. In ``DEMO`` and ``EXPO`` nothing is written, so the
+**Since 2026-09-01 that history has two homes** (Q7: only ``FLIGHT`` records).
+While a mission is open it is on the card, and ``/api/telemetry`` reads that
+mission back. In ``GROUND`` nothing is written, so the
 rows DHS publishes are kept in a bounded ring in this process instead — see
 ``live.py`` for why the ring is here and not in the browser. Either way the
 endpoint answers "the current session" and cannot return another one's rows.
@@ -26,12 +26,12 @@ device. What it owes the bus is a heartbeat, and the base class already sends
 that. Adding a status topic would mean adding a subsystem that can fail a
 bring-up, for a service whose absence a profile is entitled to intend.
 
-**Which database it reads follows DHS**, from the retained ``dhs_status``: in
-``DIAG`` the recorder writes ``diag.db``, and a dashboard still showing
-``comms.db`` would be displaying last week's trip during a bench session. Before
-DHS says anything — or when no mission is open — it falls back to the mission
-database, because the archive of past trips is worth serving whether or not one
-is being recorded right now.
+**Which database it reads follows DHS**, from the retained ``dhs_status``. There
+is one database since ``DIAG`` and its ``diag.db`` were retired (2026-12-04),
+but the rule is kept because it is what keeps the listing and the recorder
+looking at the same file whatever DHS opens. Before DHS says anything — or when
+no mission is open — it falls back to the mission database, because the archive
+of past trips is worth serving whether or not one is being recorded right now.
 
 **Nothing it does may take the process down.** A request that raises is answered
 500 and logged; a database that is not there yet is an empty archive, not an
@@ -52,8 +52,8 @@ from cubesat.dashboard.archive import Archive
 from cubesat.dashboard.http import DashboardServer
 from cubesat.dashboard.live import LiveHistory
 
-#: Bound to every interface on purpose. In ``EXPO`` the satellite *is* the
-#: network and the audience is on it; in ``DEMO`` it is a phone on the LAN. The
+#: Bound to every interface on purpose. On its access point the satellite
+#: *is* the network and the audience is on it; at home it is a phone on the LAN. The
 #: fence is the profile — HOSTD only runs this service where a profile asked for
 #: it — not a listening address.
 BIND_HOST = "0.0.0.0"  # noqa: S104
@@ -95,9 +95,12 @@ class DashboardService(Service):
         #: The mission database, until DHS says it is writing another.
         self._default_db = db_path if db_path is not None else config.DB_PATH
 
-        # The HTTP thread reads the archive while the broker thread may be
-        # swapping it for another file. One lock around both: two threads racing
-        # a swap is how a request ends up reading a closed connection.
+        # Serialises this service's own swaps of the archive (broker thread)
+        # against its start and stop. Request threads do not take it: they read
+        # whichever Archive the server holds, and one swapped out from under a
+        # request fails that request with sqlite3.Error, answered as an error
+        # rather than a crash. With one database left (2026-12-04) the swap is
+        # all but theoretical.
         self._lock = threading.RLock()
         self._archive = Archive(self._default_db, log=self.log)
         #: The charts' history in the profiles that record nothing. Holds its own
@@ -157,7 +160,7 @@ class DashboardService(Service):
     def on_message(self, topic: str, data: dict[str, Any]) -> None:
         if topic == TOPICS["dhs_telemetry"]:
             # One assembled row, exactly as DHS would have written it. Kept
-            # whether or not it was written: in DEMO and EXPO it was not, and
+            # whether or not it was written: in GROUND it was not, and
             # this ring is then the only history the charts have.
             self._live.offer(data.get("row"))
             return
@@ -165,15 +168,14 @@ class DashboardService(Service):
             return
         self._follow_mission(data)
         raw = data.get("database")
-        # Null while no mission is open. The archive of past trips is still
+        # Null while DHS has no database open. The archive of past trips is still
         # worth serving then, so this falls back rather than closing.
         target = Path(raw) if isinstance(raw, str) and raw else self._default_db
         with self._lock:
             if target == self._archive.path:
                 return
-            # The photographs move with the database they belong to: both
-            # number their missions from 1, so serving diag.db's mission 3 out
-            # of photos/ would show a FLIGHT trip's frames under a bench run.
+            # The photographs move with the database they belong to: two
+            # databases would number their missions from 1 (config.photos_root_for).
             photos = config.photos_root_for(target, self._photos_root)
             self.log.info("recorder is writing %s; serving that, photos from %s", target, photos)
             self._archive.close()
@@ -185,8 +187,8 @@ class DashboardService(Service):
     def _follow_mission(self, data: dict[str, Any]) -> None:
         """Note which mission is open, so ``/api/telemetry`` can be filtered by it.
 
-        A null mission is the normal case now rather than an edge one: ``DEMO``
-        and ``EXPO`` never open one, and that is precisely when the ring is what
+        A null mission is the normal case now rather than an edge one: ``GROUND``
+        never opens one, and that is precisely when the ring is what
         gets served.
         """
         mission = data.get("mission")

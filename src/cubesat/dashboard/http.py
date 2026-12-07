@@ -129,12 +129,12 @@ class DashboardHandler(BaseHTTPRequestHandler):
     def _telemetry(self, archive: Archive, limit: int) -> None:
         """The current session's rows, from whichever half of the system holds them.
 
-        Two sources, one question. While a mission is open — ``FLIGHT``,
-        ``DIAG`` — the rows are on the card, and are read back filtered to that
+        Two sources, one question. While a mission is open — ``FLIGHT``
+        — the rows are on the card, and are read back filtered to that
         mission: the database survives a restart of this service, and gives the
         whole depth of the session rather than the last few hours of it. With no
-        mission open — ``DEMO`` and ``EXPO``, which deliberately record nothing
-        — the same rows are in memory, put there as DHS published them.
+        mission open — ``GROUND``, which deliberately records nothing — the same
+        rows are in memory, put there as DHS published them.
 
         What matters is what neither branch can do: return rows from a session
         other than this one. The unfiltered "last N rows of the table" this

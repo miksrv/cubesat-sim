@@ -98,7 +98,7 @@ sudo rm -f /etc/mosquitto/conf.d/cubesat-acl.conf
 # broker that did not come back is the one failure that strands everything.
 sudo systemctl restart mosquitto
 
-echo "==> Access point for EXPO"
+echo "==> Access point (GROUND falls back to it)"
 # One NetworkManager connection, created here and named by config/profiles.yaml.
 # HOSTD only raises and lowers it: the SSID, the key, the address plan and the
 # DHCP server all belong to this connection, and NetworkManager stores it at
@@ -109,7 +109,8 @@ echo "==> Access point for EXPO"
 # address (10.42.0.1) and generates the key *itself*. Both then existed only
 # inside NetworkManager on the satellite, so joining the access point required
 # first getting a shell on the satellite to read the password off it — and the
-# field, where EXPO is used, is exactly where there is no other way in.
+# field, where the access point is used, is exactly where there is no other
+# way in.
 AP_CONNECTION="${CUBESAT_AP_CONNECTION:-cubesat-ap}"
 AP_INTERFACE="${CUBESAT_AP_INTERFACE:-wlan0}"
 AP_SSID="${CUBESAT_AP_SSID:-cubesat}"
@@ -120,10 +121,10 @@ AP_ADDRESS="${CUBESAT_AP_ADDRESS:-192.168.66.1/24}"
 AP_PASSWORD="${CUBESAT_AP_PASSWORD:-}"
 
 if ! command -v nmcli >/dev/null 2>&1; then
-    echo "    nmcli is not installed — skipped. EXPO needs NetworkManager."
+    echo "    nmcli is not installed — skipped. The access point needs NetworkManager."
 elif [[ -z "${AP_PASSWORD}" ]]; then
     echo "    CUBESAT_AP_PASSWORD is not set — skipped."
-    echo "    EXPO will report an error until this connection exists. Set it in"
+    echo "    GROUND cannot fall back to an access point until this connection exists. Set it in"
     echo "    ${PROJECT_DIR}/.env and re-run this script, or create the connection"
     echo "    by hand (see README)."
 else
@@ -132,8 +133,9 @@ else
     # whatever was there. Deleting a connection that is not up disturbs nothing.
     #
     # autoconnect no is load-bearing: without it NetworkManager would raise the
-    # access point at every boot, and the satellite would come up in HOSTED
-    # broadcasting instead of joining the home network.
+    # access point at every boot, and the satellite would come up broadcasting
+    # instead of joining the home network — GROUND raises it only when no saved
+    # network has answered.
     #
     # The key is visible in the process table for the duration of this command.
     # That is the cost of nmcli taking it as an argument; the file it writes is
@@ -168,12 +170,12 @@ for unit in "${ALWAYS_ON[@]}"; do
 done
 
 echo
-echo "Installed. The satellite is in the default profile (HOSTED)."
+echo "Installed. The satellite is in the default profile (GROUND)."
 echo
 # A profile is the unit of operation, so the first thing an operator is told is
 # how to apply one — and individual units are deliberately not mentioned here.
 echo "Switch profiles:"
-echo "  cubesat profile demo"
+echo "  cubesat profile ground"
 echo "  cubesat profile flight --ttl 8h --mission \"walk to work\""
 echo
 echo "Is it well?"
@@ -182,7 +184,7 @@ echo
 echo "The CLI is a thin MQTT client with no state of its own, so the same"
 echo "commands go out from the dashboard, from a LoRa uplink, or by hand:"
 echo "  mosquitto_pub -h localhost -t cubesat/command \\"
-echo "    -m '{\"command\":\"set_profile\",\"params\":{\"profile\":\"DEMO\"}}'"
+echo "    -m '{\"command\":\"set_profile\",\"params\":{\"profile\":\"FLIGHT\"}}'"
 echo
 echo "Watch what HOSTD did with it:"
 echo "  journalctl -u cubesat-hostd -f"
@@ -190,7 +192,7 @@ echo
 echo "Read the achieved profile:"
 echo "  mosquitto_sub -h localhost -t cubesat/host/status -C 1 | python3 -m json.tool"
 echo
-echo "In EXPO the satellite is its own network: join '${AP_SSID}' and open"
+echo "Away from a saved network the satellite is its own: join '${AP_SSID}' and open"
 echo "  http://${AP_ADDRESS%%/*}/"
 echo "Both belong on a sticker — see README, Joining the satellite in the field."
 echo

@@ -32,17 +32,19 @@ code is worth writing.
 | [W4](#w4-adcs-mounting-offset--requested-2026-09-01-to-be-done-on-the-running-satellite) | `[ ]` needs the satellite | The ADCS mounting offset, captured as data |
 | [W5](#w5-a-ships-log-not-mission-events--requested-2026-09-01) | `[ ]` needs a decision | A ship's log, not "Mission Events" |
 | [W10](#w10-the-walk-to-work-what-to-check-on-the-first-real-trip) | `[ ]` the trip itself | The walk to work, end to end |
+| [W12](#w12-harden-the-hostd-unit) | `[ ]` needs the satellite | Harden `cubesat-hostd.service` — deferred until it can be bench-tested |
 | [V2](#v2-tel0157-knots-to-ms-factor) | `[ ]` bench | TEL0157 knots to m/s factor |
 | [V3](#v3-tel0157-altitude-triplet-high-byte) | `[ ]` bench | TEL0157 altitude triplet high byte |
 | [V5](#v5-bno055-calibration-save-and-restore) | `[ ]` not implemented | BNO055 calibration save and restore |
-| [V6](#v6-networkmanager-client-mode-and-the-access-point-beside-it) | `[ ]` bench | NetworkManager client mode and the AP — **needs a setup step on the satellite first** |
+| [V6](#v6-grounds-fallback-access-point) | `[ ]` bench | `GROUND`'s fallback access point — **needs a setup step on the satellite first** |
 | [V7](#v7-sen0501-board-revision) | `[ ]` bench | SEN0501 board revision — `uv_index` stays null until then |
 | [V13](#v13-does-the-x728-actually-charge-the-pack-and-from-which-input) | `[ ]` bench | Does the X728 actually charge the pack, and from which input |
 | [V14](#v14-bno055-low-byte-bit-7-flips-reach-the-record) | `[ ]` bench | BNO055 low-byte bit-7 flips reach the record |
 | [V15](#v15-one-full-discharge-the-pack-curve-the-real-capacity-and-the-endurance) | `[ ]` bench | One full discharge: the pack curve, the real capacity and the endurance |
 | [V16](#v16-two-qr-codes-on-the-frame) | `[ ]` to print | Two QR codes on the frame: join the AP, open the dashboard |
+| [V17](#v17-reboot-over-lora-and-grounds-ap-fallback-never-run-on-hardware) | `[ ]` bench | `reboot` over LoRa and `GROUND`'s AP fallback, never run on hardware |
 | [Q1](#q1-keep-the-bmp280-at-0x76-and-for-what) | `[ ]` open | Keep the BMP280 at `0x76`, and for what? |
-| [Q4](#q4-may-a-safe-satellite-be-shown-in-expo) | `[ ]` open | May a `SAFE` satellite be shown in `EXPO`? |
+| [Q4](#q4-should-a-profile-change-clear-a-fault-latched-safe) | `[ ]` open | Should a profile change clear a fault-latched `SAFE`? |
 | [Q5](#q5-a-watchdog-under-the-satellite-and-what-it-must-not-undo) | `[ ]` open | A watchdog under the satellite, and what it must not undo |
 
 ---
@@ -61,20 +63,27 @@ down to its last command — `restart_service` was that one — and the **acks**
 a reply is gated on the profile rather than on the beacon flag, every command with an effect keeps
 its own answer instead of being erased by the next one, and `!photo` reports the frame it took. The
 `photo` field set the contract had described and never had is part of that, and on 2026-09-03 the
-last open question about it was measured away in `DIAG`: the frame was ready 29 seconds before the
+last open question about it was measured away in `DIAG` (the rehearsal profile, retired
+2026-12-04): the frame was ready 29 seconds before the
 reply went out, so the ack window is bounded by the radio cadence rather than by the camera
 (`comms/service.py` -> `_photo_fields`).
 
 **Where the rewrite stands.** All eight services exist, at 100 % line coverage with `ruff` and
 `mypy` clean, and all eight have now run on the satellite: `HOSTD`, `OBC`, `EPS` and `COMMS` in
 `HOSTED` on 2026-08-31, and `ADCS`, `PAYLOAD`, `DHS` and `DASHBOARD` in `DEMO` on 2026-09-01 —
-`DEPLOY` in 1.4 s, `NOMINAL`, the attitude widget and a photograph watched live. The standing caveat
-has therefore moved from services to **profiles**: `FLIGHT`, `EXPO` and `DIAG` have never been
-applied, and with them the access point (V6), a moving GNSS fix (V2, V3) and `diag.db` are untried.
-`MAINTENANCE` was applied for the first time on 2026-09-02 — to free `/dev/serial0` for the modem
-preset change — and did what it says: COMMS and the `external_units` stopped, `cubesat.local` stayed
-up, and `HOSTED` brought all of it back with no `SAFE` and no lost subsystem. **Almost everything
-left is a bench check or a decision.** What can still be written without the satellite: the
+`DEPLOY` in 1.4 s, `NOMINAL`, the attitude widget and a photograph watched live. (`HOSTED` and
+`DEMO` were two of the six profiles that became three on 2026-12-04: `GROUND` replaces them and
+`EXPO`, and `DIAG` is replaced by a short `FLIGHT` — see
+[`docs/concept.md` → Platform profiles](docs/concept.md#platform-profiles).) `MAINTENANCE` was
+applied for the first time on 2026-09-02 — to free `/dev/serial0` for the modem preset change — and
+did what it says: COMMS and the then-registered external units stopped, `cubesat.local` stayed up,
+and `HOSTED` brought all of it back with no `SAFE` and no lost subsystem.
+
+The standing caveat has therefore moved from services to **what the redesign of 2026-12-04 added
+and the field has not seen**: `FLIGHT` in the field (a moving GNSS fix, V2 and V3, and the resume
+after a real reset), `GROUND`'s fallback to its own access point (V6, V17), and `reboot` over the
+radio (V17). `GROUND` itself is mostly the old `DEMO` on a home network, which has run; what is new
+in it is the decision to fall back. **Almost everything left is a bench check or a decision.** What can still be written without the satellite: the
 photographs missing from a mission export (which blocks the public demo), the export and import
 verbs the archive dialog still lacks, the `photo` ack's frame fields — the last line of the radio
 contract still unwritten — the chart line that should break on a gap, an end-to-end test against
@@ -96,16 +105,17 @@ waiting on is entirely the walk, including the reset that has never happened on 
 
 The dialog itself is **done**: `MISSION ARCHIVE` opens a modal listing every recorded session, and
 each row replays or deletes. Deletion travels as `delete_mission` on `cubesat/command` and is
-performed by DHS, which owns the file — the row goes with its detail and its photographs, refused in
-`EXPO` and refused for the mission being recorded. Two verbs the original note wanted are still not
+performed by DHS, which owns the file — the row goes with its detail and its photographs, refused
+unless `host_status.network.mode` is `client` or `off` (so while the access point is up, or the
+network is unknown) and refused for the mission being recorded. Two verbs the original note wanted are still not
 there, and both are still blocked on something structural rather than on effort.
 
 #### W1: Mission export carries no photographs
 
 **Export is in the dialog only as far as the endpoint goes.** `GET /api/missions/<id>/export`
 returns `{mission, telemetry, attitude, radio}` as `mission-<id>.json`, and that body **carries no
-photographs** — the frames live in the mission's own photo directory (`photos/<mission_id>/`, or
-`photos-diag/<mission_id>/` for a `DIAG` run) and are listed separately. So a dialog
+photographs** — the frames live in the mission's own photo directory (`photos/<mission_id>/`) and
+are listed separately. So a dialog
 that offers "export" and hands back a file with an empty camera panel will surprise someone, and the
 backend-less demo build replays a trip the same way. Closing that means either embedding the frames
 (a mission's worth of JPEGs inside one JSON) or exporting a container, and that is the decision
@@ -203,26 +213,29 @@ The use case `FLIGHT` exists for, written down as a sequence because every piece
 and none of it has been done end to end. Everything below is code that exists and has never met a
 morning.
 
-1. **Boot lands in `HOSTED`.** Nothing to do — that is the default profile, deliberately not
-   persisted across a reboot.
+1. **Boot lands in `GROUND`.** Nothing to do — that is the default profile, deliberately not
+   persisted across a reboot. At home it joins the home network; the dashboard is up.
 2. **Start the trip from the phone**, over the Heltec: `profile flight` in the Meshtastic channel.
-   The satellite is listening in `HOSTED` (the profile permits the radio; `STANDBY` has no beacon
-   row, so it hears without transmitting). With no `--mission` the mission is labelled with its own
+   The satellite is listening in `GROUND` (the profile permits the radio, and answers; the beacon
+   starts off, so it volunteers nothing). With no `--mission` the mission is labelled with its own
    start time; with no `--ttl` the profile's 600 minutes apply, which is the strap for a trip
    somebody forgets to end.
 3. **`FLIGHT` should then**: stop the units the profile does not name, take Wi-Fi down, set the
    `powersave` governor, open a mission, record telemetry and the GNSS track, photograph itself every
    `photos.mission_interval_sec` (300 s), and beacon (`downlink.beacon` is true there).
-4. **End it on arrival**, again from the phone: `profile demo` or `profile expo`. DHS closes the
-   mission on the profile change; the beacon goes quiet, because those profiles start transmission
-   off; the dashboard comes up. Then `ssh` and `sudo poweroff` — or `cubesat status` first, which is
-   the one command that answers without a browser.
-5. **Look at it at home** in `DEMO`: the mission in the archive, its track on the map, its charts,
+4. **End it on arrival**, again from the phone: `profile ground` (or `reboot`, which lands in the
+   same place). DHS closes the mission (`profile_change`, or `shutdown` after a reboot); the
+   beacon goes quiet, because
+   `GROUND` starts transmission off; the dashboard comes up. At work there is no network the
+   satellite knows, so after 60 s it raises its own access point — join it from the phone, open
+   `http://192.168.66.1/`, and SSH is reachable on the same network. `cubesat status` is the one command that answers
+   without a browser.
+5. **Look at it at home** in `GROUND`: the mission in the archive, its track on the map, its charts,
    its photographs changing as the replay plays.
 
 **Steps 2 and 4 are no longer untried, only their setting is.** On 2026-09-05 the profile was
-switched to `DEMO` and back to `HOSTED` over the radio from 2–3 km away, with no line of sight and a
-foreign ridge-top router carrying the packets, and `!sys`, `!pos`, `!ping` and `!photo` all answered
+switched to `DEMO` and back to `HOSTED` (both since folded into `GROUND`) over the radio from 2–3 km
+away, with no line of sight and a foreign ridge-top router carrying the packets, and `!sys`, `!pos`, `!ping` and `!photo` all answered
 across the same walk (`docs/hardware-heltec-lora32-v4.md` → The private channel is relayed). So what
 the walk still has to prove about the radio is range from the route itself, not whether commanding a
 satellite you cannot see works.
@@ -233,8 +246,11 @@ What to watch for, in order of how likely it is to bite:
   numbers rather than errors.
 - **Battery** — V13. An hour each way should be comfortable: on battery the SOC falls at a rate the
   load explains (2026-09-01), but whether it started full is exactly what V13 leaves open.
-- **The beacon reset on arrival.** Switching to `DEMO` is what silences it; if it keeps beaconing at
-  a desk, the reset in `_reconcile_downlink` did not happen.
+- **The beacon reset on arrival.** Switching to `GROUND` is what silences it; if it keeps beaconing
+  at a desk, the reset in `_reconcile_downlink` did not happen.
+- **The access point at the far end** — V6 and V17. `profile ground` at work is the first time the
+  fallback is needed for real, and the minute before it comes up is a minute with no way in but the
+  radio.
 - **`cubesat` on the operator's `PATH`.** It ran on the Pi on 2026-09-01 — `cubesat status` answers
   in about 2.5 s — but only as `/opt/cubesat-sim/venv/bin/cubesat`, because the console script lives
   in the virtualenv the services use and nothing put it on a login shell's path. `scripts/install.sh`
@@ -252,7 +268,29 @@ publish its first `eps_status` after a boot (the rule waits `resume.evidence_tim
 withholds rather than guessing if nothing arrives), whether the `clear_resume` lands 300 s later,
 and whether the mains pin reads false the instant the pack takes over — the whole decision rests on
 that one bit, and a PLD pin that lags by a few seconds during the switchover would read as a desk.
-Then repeat it at a desk on mains: it must stay in `HOSTED`, and say `rs=0 why=mains`.
+Then repeat it at a desk on mains: it must stay in `GROUND`, and say `rs=0 why=mains`. And once on
+battery with `reboot` sent from the phone instead of a pulled plug: it must come back in `GROUND`
+and say `rs=0 why=reboot` — see V17.
+
+### W12: Harden the HOSTD unit
+
+**Deferred on 2026-12-04, deliberately, because it needs the satellite to test.** Every other unit
+here runs under `ProtectSystem=strict`, `ProtectHome=yes` and `NoNewPrivileges=yes`;
+`cubesat-hostd.service`, the one that runs as root, has none of it. The same day's redesign closed
+the concrete risk that made hardening urgent — HOSTD now writes only into its own root-only
+directories (`/var/lib/cubesat-hostd/`, `/run/cubesat-hostd/`), atomically and with `O_NOFOLLOW`, and
+logs to the journal alone — so what is left is defence in depth rather than a known hole.
+
+**Why not just write it.** HOSTD's whole job is reaching outside a sandbox: `systemctl` on other
+units, `nmcli` over D-Bus, the cpufreq files in `/sys`, `poweroff` and `reboot`. A directive that
+blocks any of those does not fail a test — the mock HAL cannot fail that way — it fails on the
+satellite, and the profile that would discover it is `FLIGHT`, where a HOSTD that cannot bring the
+Wi-Fi back is a satellite reachable only by power cycle. So the work is a candidate set
+(`ProtectSystem=strict` with `ReadWritePaths=` for its two directories and what NetworkManager and
+cpufreq need, `ProtectHome=yes`, `PrivateTmp=yes`, a narrowed `CapabilityBoundingSet=`), then every
+action exercised on the bench: each profile applied, `GROUND`'s fallback raised and dropped,
+`set_governor`, `restart_service`, `reboot`, and a `CRITICAL` `poweroff`. `systemd-analyze security
+cubesat-hostd` scores the before and after.
 
 ### Bench checks the code is waiting on
 
@@ -291,17 +329,19 @@ produced the `SYS_ERR = 9` session already recorded there.
 minutes took the sensor to a full `sys 3 / gyro 3 / accel 3 / mag 3` — the first time this project
 has seen it — and `yaw` immediately started publishing (548 of 599 samples, around 181°), which is
 the withholding rule working exactly as designed. It was then lost, as it always will be, at the
-next stop of ADCS: a profile change to `HOSTED` is enough. So the cost of not having V5 is not only
+next stop of ADCS: a profile change to `HOSTED` (then the desk profile, which ran no ADCS) was
+enough, and today `MAINTENANCE` or any restart of ADCS is. So the cost of not having V5 is not only
 a wait after a reset — it is that **every calibration is hand-made and unrepeatable**, and any
 procedure needing a calibrated sensor (notably [W4](#w4-adcs-mounting-offset--requested-2026-09-01-to-be-done-on-the-running-satellite))
 has to redo those two minutes each time, in the field included.
 
-#### V6: NetworkManager client mode, and the access point beside it
+#### V6: `GROUND`'s fallback access point
 
 **There is a setup step on the satellite before this can be checked at all** (2026-09-04). The AP is
 no longer `nmcli device wifi hotspot` but a named NetworkManager connection, `cubesat-ap`, which
-`scripts/install.sh` creates from `CUBESAT_AP_SSID`, `CUBESAT_AP_PASSWORD` and `CUBESAT_AP_ADDRESS`.
-A satellite updated by `git pull` alone has no such connection, so `EXPO` will report
+`scripts/install.sh` creates from `CUBESAT_AP_SSID`, `CUBESAT_AP_PASSWORD` and `CUBESAT_AP_ADDRESS`,
+and which `GROUND` names as its `network.fallback`. A satellite updated by `git pull` alone has no
+such connection, so a `GROUND` that finds no saved network will report
 `nmcli connection up cubesat-ap: …` on `host_status` and stay in `unknown` mode until it exists. So
 the first step is on the running satellite: set those three in `.env` in the checkout and re-run
 `scripts/install.sh`, which reads that file (since 2026-09-05 — until then it read the environment
@@ -313,17 +353,24 @@ instead of joining the home network.
 
 1. `nmcli connection show cubesat-ap` — it is there, `autoconnect` is `no`, `ipv4.addresses` is what
    was asked for.
-2. Apply `EXPO`. `host_status.network` should read `{mode: ap, ssid: cubesat, clients: 0}` — and the
-   SSID is now read back off the connection rather than echoed from a profile, so a null there means
-   the query failed while the AP is genuinely up, which is worth noticing rather than shrugging at.
+2. Apply `GROUND` with no saved network in reach — the home router off, or the satellite somewhere
+   it has never been. After `fallback_after_sec` (60 s) `host_status.network` should read
+   `{mode: ap, ssid: cubesat, clients: 0, fallback: true}` — and the SSID is read back off the
+   connection rather than echoed from a profile, so a null there means the query failed while the AP
+   is genuinely up, which is worth noticing rather than shrugging at.
 3. Join from a phone with the password from `.env`, open `http://192.168.66.1/`, watch `clients`
    go to 1.
-4. Apply `HOSTED`. `nmcli connection down cubesat-ap` runs, NetworkManager rejoins the home network
-   on its own, and `host_status.network.mode` is `client`.
+4. Bring the home network back and re-apply `GROUND` (or reboot). `nmcli connection down cubesat-ap`
+   runs, NetworkManager rejoins the home network, and `host_status.network` reads `mode: client`,
+   `fallback: false`. The home router returning on its own must **not** do this — the choice is made
+   once per apply, so phones on the access point are not knocked off it.
+5. Apply `MAINTENANCE` from the fallen-back `GROUND`: the access point must stay up, because the two
+   profiles share a network block and HOSTD leaves an unchanged network alone.
 
-**Why it is not settled.** Written against the documentation, never run on the Pi. `EXPO` depends on
-it, and so does the far end of the first `FLIGHT` trip: at work there is no network the satellite
-knows, so the access point is the only way to reach the dashboard or a shell.
+**Why it is not settled.** Written against the documentation, never run on the Pi. `GROUND` in any
+room without a known network depends on it, and so does the far end of the first `FLIGHT` trip: at
+work there is no network the satellite knows, so the access point is the only way to reach the
+dashboard or a shell.
 
 #### V7: SEN0501 board revision
 
@@ -410,9 +457,9 @@ happened.
 #### V15: One full discharge: the pack curve, the real capacity and the endurance
 
 **Nothing about this pack is measured except one slope at one voltage.** −197 mV/h at 3.73–3.76 V
-under the HOSTED load, 2026-09-03. Everything else — the endurance, the capacity, the shape of the
-curve — is inference from that one number and a generic 18650 discharge curve, and three things now
-rest on it:
+under the `HOSTED` load (the former desk profile: OBC, EPS and COMMS only), 2026-09-03. Everything
+else — the endurance, the capacity, the shape of the curve — is inference from that one number and a
+generic 18650 discharge curve, and three things now rest on it:
 
 - `common/battery.py` → `CURVE`, the voltage-to-percentage table every displayed percentage, the
   beacon's `b` field and both time-remaining estimates come from. Marked inferred at the constant.
@@ -445,8 +492,8 @@ the profile it was measured in belongs in the note beside it.
 cameras join natively, and `http://192.168.66.1/`, which opens the dashboard. Print it, and stick it
 where a visitor's hand naturally goes — the side away from the camera and the antenna.
 
-**Why it is on this list rather than in a drawer.** It is the whole user interface of `EXPO` for
-anybody who is not the operator, and it is what makes the walk-to-work case work at the far end: two
+**Why it is on this list rather than in a drawer.** It is the whole user interface of `GROUND` on
+its own access point for anybody who is not the operator, and it is what makes the walk-to-work case work at the far end: two
 taps instead of typing an SSID, a password and an address into a phone in a corridor. It also
 replaces a captive portal, which was considered on 2026-09-04 and deliberately not built — that
 would have wanted a DNS hijack of every name a phone tries, a `dnsmasq-shared.d` drop-in
@@ -458,6 +505,40 @@ the satellite. That is the right trade for a science fair and the wrong one for 
 if the unit is ever left unattended somewhere it matters, change `CUBESAT_AP_PASSWORD`, re-run
 `scripts/install.sh`, and print a new sticker.
 
+#### V17: `reboot` over LoRa and `GROUND`'s AP fallback, never run on hardware
+
+**Both were written on 2026-12-04 and neither has run on the Pi.** Each is a path whose failure is
+being unreachable, which is the one failure no test of this repository can produce.
+
+**`reboot` over the radio.** Send `reboot` from the phone on the `CubeSat` channel, on the desk first
+and then on battery in `FLIGHT`:
+
+1. The answer must arrive **before** the satellite goes down — OBC relays to HOSTD 15 s after the
+   command, and the reply is scheduled in the same COMMS wake that relayed it. A reboot whose
+   acknowledgement never arrives is indistinguishable, from a phone, from a command that was not
+   heard.
+2. `/var/lib/cubesat-hostd/last-profile` must carry `ended_by: "reboot"` (read it as root after the
+   satellite is back — HOSTD writes it before `systemctl reboot`, and a reboot that outruns the
+   write is the case worth catching).
+3. The satellite must come back in `GROUND`. From `FLIGHT` on battery that is the sixth resume
+   condition doing its job: one radio line `boot=FLIGHT rs=0 why=reboot`, and the trip's mission
+   closed as `shutdown`, not `interrupted`.
+4. A second, quick reset right after (a pulled plug inside the boot) must still find the record of
+   the interrupted run: the boot default is not written to `last-profile` until OBC sends
+   `boot_settled`.
+
+**`GROUND`'s fallback.** V6 checks the access point itself; what is new here is the decision to fall
+back: a `GROUND` boot with no saved network in reach waits `fallback_after_sec` (60 s), raises
+`cubesat-ap`, and reports `fallback: true`, while a boot on the home network never raises it. Worth
+timing on the real radio rather than trusting the number: how long NetworkManager actually takes to
+join a remembered network after the radio comes on, because a home network slower than 60 s to
+answer would send a satellite on its own desk into access-point mode.
+
+**Why it is not settled.** Both were exercised against fakes only. The walk in
+[W10](#w10-the-walk-to-work-what-to-check-on-the-first-real-trip) depends on both: `profile ground`
+at work is the fallback's first real use, and `reboot` is the way back from a trip that has gone
+wrong.
+
 ### Decisions still open
 
 Tracked in [`docs/concept.md` → Open questions](docs/concept.md#open-questions):
@@ -465,14 +546,23 @@ Tracked in [`docs/concept.md` → Open questions](docs/concept.md#open-questions
 #### Q1: Keep the BMP280 at `0x76`, and for what?
 
 `BMP280` at `0x76` duplicates the SEN0501 pressure reading — keep it, and for what? Log both and
-compare over a few sessions; `DIAG` is the natural place, now that it rehearses a real mission.
+compare over a few sessions; a short `FLIGHT` on the desk is the natural place, since it records
+a real mission.
 
 **Blocks:** —
 
-#### Q4: May a `SAFE` satellite be shown in `EXPO`?
+#### Q4: Should a profile change clear a fault-latched `SAFE`?
 
-May a human move a fault-latched (`SAFE`) satellite into `EXPO` to show it to an audience? Probably
-yes, with the fault displayed — but it needs deciding rather than falling out of the implementation.
+This was asked as "may a `SAFE` satellite be shown in `EXPO`?", and that form is moot since
+2026-12-04: the show profile is now `GROUND`, which is also where every boot, every `reboot` and
+every TTL lands, so it cannot be a profile a fault keeps the satellite out of.
+
+The question underneath has meanwhile been answered by the implementation rather than decided, which
+is what this item warned against. Today any profile change clears the fault latch and re-runs
+`DEPLOY` (`obc/service.py`), so a fault that is still there — a subsystem missing — is found again
+and `SAFE` latches again. A fault `DEPLOY` cannot see is forgotten by the change. Whether that is
+acceptable, and whether the dashboard on `GROUND`'s access point should show visitors the earlier
+`SAFE` at all, is what is left to decide.
 
 **Blocks:** —
 

@@ -85,6 +85,9 @@ def test_mission_list_reruns_itself_as_the_owner_of_the_database(monkeypatch, ca
     ((file, args),) = calls
     assert file == "/usr/bin/sudo"
     assert args[:4] == ["/usr/bin/sudo", "-u", "cubesat", "--"]
+    # This interpreter and this module, never `cubesat` off sudo's PATH: the
+    # account it becomes may resolve that name to something else entirely.
+    assert args[4:7] == [cli.sys.executable, "-m", "cubesat.cli.main"]
     assert args[-3:] == ["mission", "list", "--all"]
     assert "belongs to cubesat; re-running as cubesat" in capsys.readouterr().err
 
@@ -122,7 +125,7 @@ def test_a_profiles_file_that_will_not_load_is_reported_not_raised(monkeypatch, 
     # A typo in profiles.yaml is an operator's problem, and a traceback is a
     # worse way to be told about it than a sentence.
     def explode():
-        raise ProfileError("profiles.yaml: EXPO: unknown key 'downlnk'")
+        raise ProfileError("profiles.yaml: GROUND: unknown key 'downlnk'")
 
     monkeypatch.setattr(cli.profiles_module, "load", explode)
     assert cli.main(["profile", "demo"]) == 1
@@ -139,10 +142,10 @@ def test_an_unreachable_broker_says_what_to_check(monkeypatch, capsys):
 
 
 def test_profile_with_no_name_shows_the_platform(broker, capsys):
-    broker.deliver(TOPICS["host_status"], {"profile": "DEMO", "profile_requested": "DEMO"})
+    broker.deliver(TOPICS["host_status"], {"profile": "GROUND", "profile_requested": "GROUND"})
     broker.deliver(TOPICS["obc_status"], {"status": "NOMINAL"})
     assert cli.main(["profile"]) == 0
-    assert "DEMO" in capsys.readouterr().out
+    assert "GROUND" in capsys.readouterr().out
 
 
 def test_profile_with_a_name_publishes_the_switch(broker, capsys):
@@ -159,7 +162,7 @@ def test_profile_with_a_name_publishes_the_switch(broker, capsys):
 
 
 def test_status_prints_to_stdout_and_returns_zero(broker, capsys):
-    broker.deliver(TOPICS["obc_status"], {"status": "NOMINAL", "profile": "DEMO"})
+    broker.deliver(TOPICS["obc_status"], {"status": "NOMINAL", "profile": "GROUND"})
     assert cli.main(["status"]) == 0
     assert "State:" in capsys.readouterr().out
 
@@ -237,13 +240,24 @@ def test_restart_goes_through_hostd_rather_than_around_it(broker, capsys):
     # allowlist, and onto host_status like a profile switch.
     broker.deliver(
         TOPICS["host_status"],
-        {"profile": "DEMO", "errors": [], "units": {"cubesat@adcs.service": "active"}},
+        {"profile": "GROUND", "errors": [], "units": {"cubesat@adcs.service": "active"}},
     )
     assert cli.main(["restart", "adcs"]) == 0
     published = broker.payloads(TOPICS["command"])[-1]
     assert published["command"] == "restart_service"
     assert published["params"] == {"service": "adcs"}
     assert "adcs restarted (now active)" in capsys.readouterr().out
+
+
+def test_reboot_asks_once_and_waits_for_nothing(broker, capsys):
+    # The answer would be the satellite going away, which this session is
+    # about to experience directly.
+    assert cli.main(["reboot"]) == 0
+    published = broker.payloads(TOPICS["command"])
+    assert [p["command"] for p in published] == ["reboot"]
+    out = capsys.readouterr().out
+    assert "Reboot requested" in out
+    assert "GROUND" in out
 
 
 def test_restart_of_an_unknown_service_needs_no_broker(capsys):
@@ -254,7 +268,7 @@ def test_restart_of_an_unknown_service_needs_no_broker(capsys):
 def test_a_restart_hostd_complained_about_is_not_a_success(broker, capsys):
     broker.deliver(
         TOPICS["host_status"],
-        {"profile": "DEMO", "errors": ["restart cubesat@dhs.service: unit failed"], "units": {}},
+        {"profile": "GROUND", "errors": ["restart cubesat@dhs.service: unit failed"], "units": {}},
     )
     assert cli.main(["restart", "dhs"]) == 1
     assert "unit failed" in capsys.readouterr().err

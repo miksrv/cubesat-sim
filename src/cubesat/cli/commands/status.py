@@ -92,7 +92,7 @@ def _power(eps: dict[str, Any] | None) -> str:
 
 def _radio(comms: dict[str, Any] | None) -> str:
     """Quiet and deaf are different states, and this is where an operator checks
-    which one the beacon is in — `DEMO` and `EXPO` start it off deliberately."""
+    which one the beacon is in — `GROUND` starts it off deliberately."""
     if comms is None:
         return "not running"
     if not comms.get("lora_listening"):

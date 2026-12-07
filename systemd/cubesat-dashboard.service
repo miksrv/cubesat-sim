@@ -9,7 +9,6 @@
 Description=CubeSat local dashboard
 After=network.target mosquitto.service
 Wants=mosquitto.service
-PartOf=cubesat.target
 
 [Service]
 Type=simple
@@ -33,7 +32,7 @@ ProtectHome=yes
 PrivateTmp=yes
 
 # Port 80, without root. The dashboard's address is printed on a demo card and
-# on the QR sticker for EXPO — `http://cubesat.local`, `http://192.168.66.1/` —
+# on the QR sticker for the access point — `http://cubesat.local`, `http://192.168.66.1/` —
 # and neither carries a port, so the service has to be on the one a browser
 # assumes. AmbientCapabilities hands an unprivileged process exactly this one
 # capability at exec time and is compatible with NoNewPrivileges above; the

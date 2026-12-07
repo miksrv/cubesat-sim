@@ -30,7 +30,7 @@ def test_it_starts_in_boot(machine):
 
 
 def test_boot_leads_to_standby_and_no_further_on_its_own(machine):
-    # STANDBY is where a satellite under HOSTED lives. Nothing brings the
+    # STANDBY is where a satellite under MAINTENANCE lives. Nothing brings the
     # subsystems up until a profile asks for them.
     machine.fire(mission_machine.BOOT_COMPLETE)
     assert machine.state is STANDBY

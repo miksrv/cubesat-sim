@@ -37,7 +37,7 @@ lon=37.6173 alt=156 sat=23 m=42
 that resumes a trip after a reset — or declines to — says so once on coming up:
 ``boot=FLIGHT rs=1`` for a resumed trip, ``boot=FLIGHT rs=0 why=mains`` for a
 refusal and the reason for it. It is transmitted only when something resumable
-was interrupted, because a desk reboot in ``HOSTED`` is not news and airtime on
+was interrupted, because a desk reboot in ``GROUND`` is not news and airtime on
 a shared mesh is not free. A refusal that says nothing is indistinguishable from
 a satellite that never woke up, which is why ``rs=0`` is transmitted at all.
 

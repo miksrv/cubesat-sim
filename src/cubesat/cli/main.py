@@ -98,6 +98,11 @@ def _parser() -> argparse.ArgumentParser:
     )
     restart.add_argument("service", help=f"one of: {', '.join(sorted(KNOWN_SERVICES))}")
 
+    sub.add_parser(
+        "reboot",
+        help="restart the host through OBC and HOSTD; it comes back in GROUND",
+    )
+
     return parser
 
 
@@ -161,6 +166,8 @@ def main(argv: list[str] | None = None) -> int:
                 code, lines = status_cmd.show(session)
             elif args.command == "restart":
                 code, lines = _restart(session, args.service)
+            elif args.command == "reboot":
+                code, lines = _reboot(session)
             else:
                 code, lines = _beacon(session, args.state)
     except BrokerUnavailable as exc:
@@ -194,7 +201,13 @@ def _rerun_as(owner: str, argv: list[str] | None) -> int:
                 "write. Run it as the owner, or install sudo.",
             ],
         )
-    command = [sudo, "-u", owner, "--", sys.argv[0], *(sys.argv[1:] if argv is None else argv)]
+    # The interpreter and the module, not sys.argv[0]: that is the console
+    # script when run as `cubesat`, but `-m` when run as `python -m
+    # cubesat.cli.main`, and sudo cannot execute "-m".
+    command = [
+        sudo, "-u", owner, "--", sys.executable, "-m", "cubesat.cli.main",
+        *(sys.argv[1:] if argv is None else argv),
+    ]
     sys.stderr.write(f"{where} belongs to {owner}; re-running as {owner}.\n")
     try:
         os.execvp(sudo, command)
@@ -234,6 +247,21 @@ def _restart(session: Session, service: str) -> tuple[int, list[str]]:
     return 0, [f"{service} restarted (now {state or 'unknown'})."]
 
 
+def _reboot(session: Session) -> tuple[int, list[str]]:
+    """Ask for a reboot — the same ``reboot`` the radio and the dashboard send.
+
+    Not ``sudo reboot``, for the reason ``restart`` goes through HOSTD: this way
+    HOSTD notes in ``last-profile`` that the run ended on purpose, so a
+    ``FLIGHT`` does not resume itself on the way back up, and DHS closes its
+    mission as a shutdown. Nothing is awaited: the answer would be the
+    satellite going away, which this session is about to experience directly.
+    """
+    session.send("reboot")
+    return 0, [
+        "Reboot requested. OBC asks HOSTD in about 15 s; the satellite comes back in GROUND.",
+    ]
+
+
 def _beacon(session: Session, state: str) -> tuple[int, list[str]]:
     """Ask for the beacon on or off — the same command the radio and the
     dashboard console send, and bounded by the same envelope.
@@ -269,3 +297,7 @@ def _print(code: int, lines: list[str]) -> int:
     for line in lines:
         stream.write(f"{line}\n")
     return code
+
+
+if __name__ == "__main__":  # pragma: no cover - the re-exec target above
+    sys.exit(main())

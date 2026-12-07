@@ -56,7 +56,7 @@ def free_space(monkeypatch):
 
 
 def nominal(client, state=MissionState.NOMINAL):
-    client.deliver(TOPICS["obc_status"], {"status": state.value, "profile": "DEMO"})
+    client.deliver(TOPICS["obc_status"], {"status": state.value, "profile": "GROUND"})
 
 
 def wait_until(predicate, timeout=3.0):
@@ -199,7 +199,7 @@ def test_the_sensor_reports_in_before_the_camera_probe_finishes(payload):
 
 
 def test_a_deploy_the_service_survived_republishes_the_status(payload):
-    # A DEMO→EXPO switch keeps PAYLOAD running, and a status published only on
+    # A GROUND→GROUND switch keeps PAYLOAD running, and a status published only on
     # change would leave that DEPLOY with no fresh evidence inside its window.
     service, client, _, _ = payload
     service.on_start()
@@ -331,7 +331,7 @@ def test_a_diag_mission_files_beside_the_trips_not_among_them(payload, tmp_path)
     # same message as the id.
     service, client, _, _ = payload
     nominal(client)
-    open_mission(client, 42, database=config.DIAG_DB_PATH)
+    open_mission(client, 42, database=config.DB_PATH.parent / "diag.db")
     client.deliver(TOPICS["command"], {"command": "take_photo", "request_id": "r1"})
     path = photo_messages(client)[-1]["path"]
     assert path.startswith(str(tmp_path / "photos-diag" / "42"))
@@ -343,7 +343,7 @@ def test_the_root_moves_with_the_database_mid_series(payload, tmp_path):
     # a DIAG rehearsal to a FLIGHT trip must not keep filing into photos-diag/.
     service, client, _, _ = payload
     nominal(client)
-    open_mission(client, 3, database=config.DIAG_DB_PATH)
+    open_mission(client, 3, database=config.DB_PATH.parent / "diag.db")
     assert client.last(TOPICS["payload_status"])["photo_dir"] == str(
         tmp_path / "photos-diag" / "3"
     )
@@ -364,7 +364,7 @@ def test_a_mission_with_no_database_reads_as_no_mission(payload, caplog):
 
 
 def test_a_photo_with_no_mission_open_is_delivered_and_then_deleted(payload, tmp_path):
-    # The DEMO/EXPO case: a photograph is taken because somebody asked, they see
+    # The GROUND/GROUND case: a photograph is taken because somebody asked, they see
     # it, and nothing is kept — the card is never touched. The pixels are in the
     # message, which is the whole delivery.
     service, client, _, _ = payload
@@ -405,7 +405,7 @@ def test_a_mission_that_closes_sends_later_photos_to_the_scratch_directory(paylo
 def test_the_retained_photograph_is_cleared_when_the_service_starts(payload):
     # payload_photo is retained so a page opened minutes later still shows the
     # last frame. HOSTD starts this service as a profile is applied, so a start
-    # is where one session ends: a visitor at an EXPO stand must not meet the
+    # is where one session ends: a visitor at an GROUND stand must not meet the
     # previous demonstration's photograph as though it were current.
     service, client, _, _ = payload
     service.on_start()

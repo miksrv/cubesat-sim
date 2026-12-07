@@ -3,7 +3,7 @@
 The unit tests call ``handle()`` directly. Here ``run()`` drives: the signal
 handlers, the heartbeat thread, the real Unix socket and the shutdown path all
 participate at once. Everything below is a scenario an operator can actually
-produce — a cold boot, a science fair, a walk, a flat battery, a dead broker —
+produce — a cold boot, a walk, a flat battery, a dead broker, a reboot —
 rather than a method call.
 """
 
@@ -26,7 +26,7 @@ from cubesat.common.topics import TOPICS
 from cubesat.hostd.allowlist import DASHBOARD_UNIT, unit_for
 from cubesat.hostd.executor import RecordingExecutor
 from cubesat.hostd.service import HostdService
-from tests.unit.hostd.test_service import EXTERNAL_UNITS, profiles_yaml
+from tests.unit.hostd.test_service import PROFILES
 
 MISSION_UNITS = tuple(unit_for(name) for name in ("adcs", "comms", "dhs", "payload"))
 
@@ -42,22 +42,25 @@ def socket_path():
 
 @pytest.fixture(autouse=True)
 def last_profile(tmp_path, monkeypatch):
-    """Keep the informational file out of the shared test data directory: OBC's
-    tests assert that nothing but HOSTD ever creates it."""
+    """Keep HOSTD's two files out of the shared test directories: OBC's tests
+    assert that nothing but HOSTD ever creates them."""
     monkeypatch.setattr(config, "LAST_PROFILE_FILE", tmp_path / "last-profile")
+    monkeypatch.setattr(config, "CURRENT_PROFILE_FILE", tmp_path / "current-profile")
 
 
 @pytest.fixture
 def hostd(service_factory, monkeypatch, socket_path, tmp_path):
     """HOSTD running for real, against a recording executor and a fake broker.
 
-    The unit registry is pinned to the test's own names — the one in the
-    shipped profiles.yaml is deployment data and legitimately changes.
+    The profiles are the unit tests' own document: the shipped profiles.yaml
+    is deployment data and legitimately changes.
     """
+    path = tmp_path / "profiles.yaml"
+    path.write_text(PROFILES)
     executor = RecordingExecutor()
     service, client = service_factory(
         HostdService,
-        profiles=profiles_yaml(tmp_path / "profiles.yaml", EXTERNAL_UNITS),
+        profiles=profiles.load(path),
         executor=executor,
         socket_path=socket_path,
     )
@@ -101,43 +104,33 @@ def latest(client):
 
 def test_a_cold_boot_comes_up_idle_reachable_and_in_the_default_profile(hostd, socket_path):
     # The satellite that shut itself down at 9 % battery on a walk and is
-    # plugged in at a desk hours later: HOSTED, home network, SSH reachable.
+    # plugged in at a desk hours later: GROUND, home network, SSH reachable.
     service, client, executor = hostd
     assert until(lambda: client.payloads(TOPICS["host_status"]))
 
     status = latest(client)
-    assert status["profile"] == status["profile_requested"] == Profile.HOSTED.value
+    assert status["profile"] == status["profile_requested"] == Profile.GROUND.value
     assert status["network"]["mode"] == "client"
+    assert status["network"]["fallback"] is False
     assert status["errors"] == []
     assert status["ttl_expires_at"] is None
-    # Of the mission services only COMMS runs — HOSTED listens on LoRa, so a
-    # satellite that rebooted away from home is still reachable by radio.
-    for unit in MISSION_UNITS:
-        expected = "active" if unit == unit_for("comms") else "inactive"
-        assert status["units"][unit] == expected
-    assert last_profile_file.read(config.LAST_PROFILE_FILE).profile == Profile.HOSTED.value
+    # Everything a person looking at the satellite needs, and COMMS among it,
+    # so a satellite that rebooted away from home is still reachable by radio.
+    assert status["units"][DASHBOARD_UNIT] == "active"
+    assert all(status["units"][unit] == "active" for unit in MISSION_UNITS)
+    # The run is recorded on the tmpfs at once, and on the card only once OBC
+    # has weighed this boot (boot_settled).
+    assert last_profile_file.read(config.CURRENT_PROFILE_FILE).profile == Profile.GROUND.value
+    assert last_profile_file.read(config.LAST_PROFILE_FILE) is None
     # And the emergency door is open.
     assert until(socket_path.exists)
 
 
-def test_a_science_fair_and_then_a_walk_home(hostd):
+def test_a_walk_and_then_back_to_the_workshop(hostd):
     # Two profile switches over MQTT, which is how every UI, bot and uplink does
     # it, and the state each one leaves behind.
     service, client, executor = hostd
     assert until(lambda: client.payloads(TOPICS["host_status"]))
-
-    client.deliver(TOPICS["host_command"], {"action": "apply_profile", "profile": "EXPO"})
-    assert until(lambda: latest(client)["profile"] == "EXPO")
-    expo = latest(client)
-    # The AP is up and the SSID is null, which is the honest pair here: the
-    # recording executor runs no nmcli, so the query that reads the broadcast
-    # name back off the connection answers nothing. A published null means "not
-    # established" everywhere in this system, and the name is one more place
-    # where guessing it — from the connection's own name, say — would be worse.
-    assert expo["network"] == {"mode": "ap", "ssid": None, "clients": 0}
-    assert expo["units"][DASHBOARD_UNIT] == "active"
-    assert all(expo["units"][unit] == "active" for unit in MISSION_UNITS)
-    assert expo["units"]["telegram-bot.service"] == "inactive"
 
     client.deliver(TOPICS["host_command"], {"action": "apply_profile", "profile": "FLIGHT"})
     assert until(lambda: latest(client)["profile"] == "FLIGHT")
@@ -151,6 +144,16 @@ def test_a_science_fair_and_then_a_walk_home(hostd):
     assert flight["ttl_expires_at"] > time.time()
     assert ("nmcli", "radio", "wifi", "off") in executor.calls
 
+    client.deliver(
+        TOPICS["host_command"], {"action": "apply_profile", "profile": "MAINTENANCE"}
+    )
+    assert until(lambda: latest(client)["profile"] == "MAINTENANCE")
+    workshop = latest(client)
+    # Nothing of ours runs, COMMS included: /dev/serial0 is the Heltec's to reflash.
+    assert workshop["network"]["mode"] == "client"
+    assert workshop["units"][DASHBOARD_UNIT] == "inactive"
+    assert all(workshop["units"][unit] == "inactive" for unit in MISSION_UNITS)
+
 
 def test_the_broker_being_dead_is_not_the_end_of_the_road(hostd, socket_path):
     # The break-glass path: FLIGHT with no Wi-Fi and no broker, and the operator
@@ -159,10 +162,10 @@ def test_the_broker_being_dead_is_not_the_end_of_the_road(hostd, socket_path):
     assert until(lambda: client.payloads(TOPICS["host_status"]))
     ask(socket_path, {"action": "apply_profile", "profile": "FLIGHT"})
 
-    reply = ask(socket_path, {"action": "apply_profile", "profile": "HOSTED"})
+    reply = ask(socket_path, {"action": "apply_profile", "profile": "GROUND"})
 
     assert reply["ok"] is True
-    assert reply["profile"] == Profile.HOSTED.value
+    assert reply["profile"] == Profile.GROUND.value
     assert reply["errors"] == []
     assert ("nmcli", "radio", "wifi", "on") in executor.calls
 
@@ -186,6 +189,22 @@ def test_a_flat_battery_ends_with_the_host_powered_off(hostd):
     )
 
     assert until(lambda: ("systemctl", "poweroff") in executor.calls)
+
+
+def test_a_reboot_from_the_ground_ends_the_run_on_purpose(hostd):
+    # OBC relays a ground `reboot`; HOSTD notes it on the card first, so the
+    # next boot does not mistake the interruption for a reset mid-trip.
+    service, client, executor = hostd
+    assert until(lambda: client.payloads(TOPICS["host_status"]))
+    client.deliver(TOPICS["host_command"], {"action": "apply_profile", "profile": "FLIGHT"})
+    assert until(lambda: latest(client)["profile"] == "FLIGHT")
+
+    client.deliver(
+        TOPICS["host_command"], {"action": "reboot", "params": {"reason": "ground command"}}
+    )
+
+    assert until(lambda: ("systemctl", "reboot") in executor.calls)
+    assert last_profile_file.read(config.LAST_PROFILE_FILE).ended_by == "reboot"
 
 
 def test_shutting_down_takes_the_emergency_door_with_it(service_factory, socket_path):

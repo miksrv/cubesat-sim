@@ -39,7 +39,7 @@ def text(lines: list[str]) -> str:
 
 
 def test_profile_reports_what_the_platform_achieved(session, fake_client):
-    fake_client.deliver(TOPICS["host_status"], {"profile": "DEMO", "profile_requested": "DEMO"})
+    fake_client.deliver(TOPICS["host_status"], {"profile": "GROUND", "profile_requested": "GROUND"})
     fake_client.deliver(TOPICS["obc_status"], {"status": "NOMINAL", "cadence_scale": 1.0})
     fake_client.deliver(
         TOPICS["dhs_status"],
@@ -49,7 +49,7 @@ def test_profile_reports_what_the_platform_achieved(session, fake_client):
     code, lines = profile_cmd.show(session)
 
     assert code == 0
-    assert "Profile:       DEMO" in text(lines)
+    assert "Profile:       GROUND" in text(lines)
     assert "Mission state: NOMINAL" in text(lines)
     assert "mission 11 — walk to work (42 rows)" in text(lines)
 
@@ -59,13 +59,13 @@ def test_profile_says_when_a_switch_only_half_applied(session, fake_client):
     # of a failed switch, so it is the thing printed rather than smoothed over.
     fake_client.deliver(
         TOPICS["host_status"],
-        {"profile": "HOSTED", "profile_requested": "EXPO", "errors": ["hostapd failed"]},
+        {"profile": "MAINTENANCE", "profile_requested": "GROUND", "errors": ["hostapd failed"]},
     )
     fake_client.deliver(TOPICS["obc_status"], {"status": "NOMINAL"})
 
     _code, lines = profile_cmd.show(session)
 
-    assert "a switch to EXPO did not fully apply" in text(lines)
+    assert "a switch to GROUND did not fully apply" in text(lines)
     assert "hostapd failed" in text(lines)
 
 
@@ -85,8 +85,8 @@ def test_a_typo_is_refused_from_this_disk(session):
 
 def test_a_profile_this_deployment_does_not_define_is_refused_too():
     trimmed = profiles.load()
-    del trimmed.profiles[Profile.DIAG]
-    wanted, complaints = profile_cmd.resolve(trimmed, "diag")
+    del trimmed.profiles[Profile.MAINTENANCE]
+    wanted, complaints = profile_cmd.resolve(trimmed, "maintenance")
     assert wanted is None
     assert "not defined in this deployment" in text(complaints)
 
@@ -113,19 +113,19 @@ def test_switching_without_a_ttl_sends_none_so_the_profile_s_own_applies(session
     # The satellite's own default is the right answer: FLIGHT carries 600
     # minutes, which is the strap on a trip somebody forgot to end.
     fake_client.deliver(
-        TOPICS["host_status"], {"profile": "DEMO", "profile_requested": "DEMO", "errors": []}
+        TOPICS["host_status"], {"profile": "GROUND", "profile_requested": "GROUND", "errors": []}
     )
-    profile_cmd.switch(session, Profile.DEMO)
-    assert fake_client.payloads(TOPICS["command"])[-1]["params"] == {"profile": "DEMO"}
+    profile_cmd.switch(session, Profile.GROUND)
+    assert fake_client.payloads(TOPICS["command"])[-1]["params"] == {"profile": "GROUND"}
 
 
 def test_a_switch_that_only_half_applied_is_not_a_success(session, fake_client):
     fake_client.deliver(
         TOPICS["host_status"],
-        {"profile": "HOSTED", "profile_requested": "EXPO", "errors": ["hostapd failed"]},
+        {"profile": "MAINTENANCE", "profile_requested": "GROUND", "errors": ["hostapd failed"]},
     )
 
-    code, lines = profile_cmd.switch(session, Profile.EXPO)
+    code, lines = profile_cmd.switch(session, Profile.GROUND)
 
     assert code == 1
     assert "applied only in part" in text(lines)
@@ -133,7 +133,7 @@ def test_a_switch_that_only_half_applied_is_not_a_success(session, fake_client):
 
 
 def test_a_switch_nobody_answered_names_the_logs_to_read(session, fake_client):
-    code, lines = profile_cmd.switch(session, Profile.EXPO)
+    code, lines = profile_cmd.switch(session, Profile.GROUND)
     assert code == 1
     assert "No answer from the satellite" in text(lines)
     assert "journalctl" in text(lines)
@@ -166,9 +166,9 @@ def test_profile_reports_a_ttl_that_is_running_out(session, fake_client):
 
 
 def test_profile_says_the_recorder_is_idle_rather_than_missing(session, fake_client):
-    # DHS runs in DEMO and EXPO and deliberately records nothing there, so
+    # DHS runs in GROUND and GROUND and deliberately records nothing there, so
     # "running but not recording" is a normal state with its own words.
-    fake_client.deliver(TOPICS["host_status"], {"profile": "DEMO", "profile_requested": "DEMO"})
+    fake_client.deliver(TOPICS["host_status"], {"profile": "GROUND", "profile_requested": "GROUND"})
     fake_client.deliver(TOPICS["obc_status"], {"status": "NOMINAL"})
     fake_client.deliver(TOPICS["dhs_status"], {"recording": False, "mission": None})
     _code, lines = profile_cmd.show(session)
@@ -193,7 +193,7 @@ def test_status_reads_the_host_metrics_off_the_published_row(session, fake_clien
     # profiles that record nothing.
     fake_client.deliver(
         TOPICS["obc_status"],
-        {"status": "NOMINAL", "profile": "DEMO", "subsystems": {"watched": ["eps"], "lost": []}},
+        {"status": "NOMINAL", "profile": "GROUND", "subsystems": {"watched": ["eps"], "lost": []}},
     )
     fake_client.deliver(TOPICS["eps_status"], {"battery_percent": 72.4, "voltage": 3.905})
     fake_client.deliver(TOPICS["comms_status"], {"lora_listening": True, "beacon_enabled": False})
@@ -224,9 +224,9 @@ def test_status_reads_the_host_metrics_off_the_published_row(session, fake_clien
 
 
 def test_status_distinguishes_a_quiet_radio_from_a_deaf_one(session, fake_client):
-    # DEMO and EXPO start the beacon off deliberately, so "quiet" has to read as
+    # GROUND and GROUND start the beacon off deliberately, so "quiet" has to read as
     # a setting rather than as a fault.
-    fake_client.deliver(TOPICS["obc_status"], {"status": "NOMINAL", "profile": "DEMO"})
+    fake_client.deliver(TOPICS["obc_status"], {"status": "NOMINAL", "profile": "GROUND"})
     fake_client.deliver(TOPICS["comms_status"], {"lora_listening": True, "beacon_enabled": False})
     _code, lines = status_cmd.show(session)
     assert "listening only (beacon off)" in text(lines)
@@ -241,7 +241,7 @@ def test_status_names_the_subsystems_obc_declared_lost(session, fake_client):
         TOPICS["obc_status"],
         {
             "status": "SAFE",
-            "profile": "DEMO",
+            "profile": "GROUND",
             "subsystems": {"watched": ["adcs", "eps"], "lost": ["adcs"]},
         },
     )
@@ -259,7 +259,7 @@ def test_status_reports_the_profile_before_the_last_boot(
     path = tmp_path / "last-profile"
     path.write_text("FLIGHT\n")
     monkeypatch.setattr(config, "LAST_PROFILE_FILE", path)
-    fake_client.deliver(TOPICS["obc_status"], {"status": "STANDBY", "profile": "HOSTED"})
+    fake_client.deliver(TOPICS["obc_status"], {"status": "STANDBY", "profile": "MAINTENANCE"})
 
     _code, lines = status_cmd.show(session)
 
@@ -277,7 +277,7 @@ def test_status_reports_the_mission_and_the_resumes_behind_this_boot(
         ),
     )
     monkeypatch.setattr(config, "LAST_PROFILE_FILE", path)
-    fake_client.deliver(TOPICS["obc_status"], {"status": "STANDBY", "profile": "HOSTED"})
+    fake_client.deliver(TOPICS["obc_status"], {"status": "STANDBY", "profile": "MAINTENANCE"})
 
     _code, lines = status_cmd.show(session)
 
@@ -308,7 +308,7 @@ def test_status_reports_a_refusal_to_resume_with_its_reason(
         TOPICS["obc_status"],
         {
             "status": "STANDBY",
-            "profile": "HOSTED",
+            "profile": "MAINTENANCE",
             "boot": {"at": 1.0, "previous": "FLIGHT", "resumed": False, "reason": "loop"},
         },
     )
@@ -324,7 +324,7 @@ def test_status_says_nothing_about_a_boot_that_interrupted_nothing(
         TOPICS["obc_status"],
         {
             "status": "STANDBY",
-            "profile": "HOSTED",
+            "profile": "MAINTENANCE",
             "boot": {"at": 1.0, "previous": None, "resumed": False, "reason": "profile"},
         },
     )
@@ -336,7 +336,7 @@ def test_status_says_nothing_about_a_last_profile_file_that_is_absent(
     session, fake_client, tmp_path, monkeypatch
 ):
     monkeypatch.setattr(config, "LAST_PROFILE_FILE", tmp_path / "absent")
-    fake_client.deliver(TOPICS["obc_status"], {"status": "STANDBY", "profile": "HOSTED"})
+    fake_client.deliver(TOPICS["obc_status"], {"status": "STANDBY", "profile": "MAINTENANCE"})
     _code, lines = status_cmd.show(session)
     assert "Before this boot" not in text(lines)
 
@@ -351,7 +351,7 @@ def test_status_reports_the_charge_rate_when_the_gauge_gives_one(session, fake_c
     # An operator checks the level, the voltage and the rate side by side. The
     # rate here is the one the old gauge driver reported forever (V12, closed
     # 2026-09-01: it was 0xFFFF decoded, not a measurement).
-    fake_client.deliver(TOPICS["obc_status"], {"status": "NOMINAL", "profile": "DEMO"})
+    fake_client.deliver(TOPICS["obc_status"], {"status": "NOMINAL", "profile": "GROUND"})
     fake_client.deliver(
         TOPICS["eps_status"],
         {"battery_percent": 66.1, "voltage": 3.92, "external_power": True, "charge_rate": -0.208},
@@ -380,7 +380,7 @@ def test_status_reports_how_long_the_pack_has_left(session, fake_client):
 
 
 def test_status_reports_how_long_a_charge_has_left(session, fake_client):
-    fake_client.deliver(TOPICS["obc_status"], {"status": "NOMINAL", "profile": "HOSTED"})
+    fake_client.deliver(TOPICS["obc_status"], {"status": "NOMINAL", "profile": "MAINTENANCE"})
     fake_client.deliver(
         TOPICS["eps_status"],
         {
@@ -412,7 +412,7 @@ def test_status_reports_the_recorder_writing_and_the_card_it_writes_to(session, 
 
 
 def test_status_calls_a_running_recorder_that_records_nothing_idle(session, fake_client):
-    fake_client.deliver(TOPICS["obc_status"], {"status": "NOMINAL", "profile": "DEMO"})
+    fake_client.deliver(TOPICS["obc_status"], {"status": "NOMINAL", "profile": "GROUND"})
     fake_client.deliver(TOPICS["dhs_status"], {"recording": False, "mission": None})
     _code, lines = status_cmd.show(session)
     assert "Recorder:  idle" in text(lines)
@@ -428,7 +428,7 @@ def test_status_says_no_fix_rather_than_zero_coordinates(session, fake_client):
 
 
 def test_status_says_when_a_profile_expects_no_subsystems(session, fake_client):
-    # HOSTED watches EPS alone; MAINTENANCE watches nothing, and an empty list
+    # MAINTENANCE watches EPS alone; MAINTENANCE watches nothing, and an empty list
     # there is correct rather than a fault.
     fake_client.deliver(
         TOPICS["obc_status"],
@@ -439,7 +439,7 @@ def test_status_says_when_a_profile_expects_no_subsystems(session, fake_client):
 
 
 def test_status_without_a_published_row_says_so_instead_of_inventing_metrics(session, fake_client):
-    fake_client.deliver(TOPICS["obc_status"], {"status": "BOOT", "profile": "HOSTED"})
+    fake_client.deliver(TOPICS["obc_status"], {"status": "BOOT", "profile": "MAINTENANCE"})
     _code, lines = status_cmd.show(session)
     assert "DHS has published no row yet" in text(lines)
     assert "Sensors:   -" in text(lines)
@@ -519,7 +519,7 @@ def test_a_long_archive_is_trimmed_with_a_note(tmp_path):
     conn = schema.connect(path, LOG)
     store = MissionStore(conn, LOG)
     for _ in range(4):
-        store.open("DEMO")
+        store.open("GROUND")
     conn.close()
 
     code, lines = mission_cmd.listing(database=path, limit=2)
@@ -534,7 +534,7 @@ def test_all_shows_every_mission(tmp_path):
     conn = schema.connect(path, LOG)
     store = MissionStore(conn, LOG)
     for _ in range(3):
-        store.open("DEMO")
+        store.open("GROUND")
     conn.close()
 
     _code, lines = mission_cmd.listing(database=path, limit=0)

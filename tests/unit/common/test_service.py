@@ -105,9 +105,9 @@ def test_raw_publish_passes_the_payload_through_untouched(service_factory):
 
 def test_mission_state_and_profile_are_absorbed(service_factory):
     service, client = service_factory(Probe)
-    client.deliver(TOPICS["obc_status"], {"status": "LOW_POWER", "profile": "EXPO"})
+    client.deliver(TOPICS["obc_status"], {"status": "LOW_POWER", "profile": "GROUND"})
     assert service.mission_state is MissionState.LOW_POWER
-    assert service.profile is Profile.EXPO
+    assert service.profile is Profile.GROUND
 
 
 def test_cadence_follows_the_mission_state(service_factory):
@@ -146,8 +146,8 @@ def test_unknown_state_or_profile_is_ignored_not_fatal(service_factory):
 
 def test_status_without_a_state_field_is_ignored(service_factory):
     service, client = service_factory(Probe)
-    client.deliver(TOPICS["obc_status"], {"profile": "DEMO"})
-    assert service.profile is Profile.DEMO
+    client.deliver(TOPICS["obc_status"], {"profile": "GROUND"})
+    assert service.profile is Profile.GROUND
     assert service.mission_state is None
 
 
@@ -557,3 +557,57 @@ def test_a_throwing_on_connected_does_not_lose_the_subscriptions(service_factory
     service, client = service_factory(Angry)
     client.connect_ok()
     assert TOPICS["eps_status"] in client.subscribed
+
+
+# ── waking early ─────────────────────────────────────────────────────────────
+
+
+def test_a_mission_state_change_wakes_the_loop(service_factory):
+    service, client = service_factory(Probe)
+    client.deliver(TOPICS["obc_status"], {"status": "LOW_POWER"})
+    assert service._wake.is_set()
+
+    started = time.monotonic()
+    service._nap(30.0)
+    assert time.monotonic() - started < 1.0
+    # Spent: the next nap sleeps its full term again.
+    assert not service._wake.is_set()
+
+
+def test_the_same_state_again_does_not_wake_anything(service_factory):
+    service, client = service_factory(Probe)
+    client.deliver(TOPICS["obc_status"], {"status": "LOW_POWER"})
+    service._wake.clear()
+    client.deliver(TOPICS["obc_status"], {"status": "LOW_POWER"})
+    assert not service._wake.is_set()
+
+
+def test_stop_wakes_the_loop_too(service_factory):
+    service, _ = service_factory(Probe)
+    service.stop()
+    assert service._wake.is_set()
+
+
+def test_a_service_sleeping_out_a_slow_cadence_ticks_at_once_on_a_change(service_factory):
+    # A subsystem in LOW_POWER at a 5 s cadence used to sit out the rest of that
+    # sleep after DEPLOY began, and miss a window it had something to say in.
+    service, client = service_factory(Probe)
+    client.deliver(TOPICS["obc_status"], {"status": "LOW_POWER"})  # 5 s cadence
+    service._wake.clear()  # that change is old news by the time the loop runs
+    thread = threading.Thread(target=service.run, daemon=True)
+    thread.start()
+    client.connect_ok()
+    deadline = time.monotonic() + 3.0
+    while service.ticks < 1 and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert service.ticks == 1
+
+    client.deliver(TOPICS["obc_status"], {"status": "NOMINAL"})
+    deadline = time.monotonic() + 2.0
+    while service.ticks < 2 and time.monotonic() < deadline:
+        time.sleep(0.01)
+
+    service.stop()
+    thread.join(timeout=3)
+    assert service.ticks >= 2
+    assert not thread.is_alive()

@@ -46,4 +46,4 @@ rsync -rl --no-perms --omit-dir-times --delete "${CLIENT}/dist/" "${TARGET}:${RE
 
 echo
 echo "Deployed. The service picks it up with no restart — it reads from disk per"
-echo "request. It runs in profiles whose 'dashboard' is true: DEMO, EXPO, DIAG."
+echo "request. It runs in profiles whose 'dashboard' is true: GROUND."

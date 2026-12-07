@@ -10,7 +10,7 @@ from cubesat.obc import deploy, power_policy
 from cubesat.obc import service as obc_service
 from cubesat.obc.service import ObcService
 
-#: What DEMO, EXPO and FLIGHT all ask for.
+#: What GROUND and FLIGHT both ask for.
 MISSION_SERVICES = ("adcs", "payload", "dhs", "comms")
 
 #: Pack voltages placed relative to the thresholds rather than spelled out. The
@@ -67,7 +67,7 @@ def pinned_power(cfg, profile, *, governor, cadence_scale):
     """Give one profile the power knobs a test needs, in place of the shipped ones.
 
     Both values below used to be read straight out of ``config/profiles.yaml``,
-    where ``DIAG`` carried ``performance`` and ``0.2``. On 2026-09-01 DIAG became
+    where ``FLIGHT`` carried ``performance`` and ``0.2``. On 2026-09-01 FLIGHT became
     a rehearsal of FLIGHT and legitimately went to ``ondemand`` and ``1.0``,
     which left two tests asserting the defaults and therefore proving nothing:
     a delivery mechanism that carries 1.0 correctly would carry a broken 1.0
@@ -158,7 +158,7 @@ def command(client, name, **fields):
     client.deliver(TOPICS["command"], {"command": name, **fields})
 
 
-def bring_up(service, client, profile="DEMO", ttl_expires_at=None):
+def bring_up(service, client, profile="GROUND", ttl_expires_at=None):
     """Take a fresh OBC all the way to NOMINAL under an active profile."""
     service.on_start()
     host_status(client, profile, ttl_expires_at=ttl_expires_at)
@@ -203,13 +203,13 @@ def test_it_does_not_subscribe_to_its_own_status(obc):
     service, client, _ = obc
     client.connect_ok()
     assert TOPICS["obc_status"] not in client.subscribed
-    client.deliver(TOPICS["obc_status"], {"status": "SAFE", "profile": "EXPO"})
+    client.deliver(TOPICS["obc_status"], {"status": "SAFE", "profile": "GROUND"})
     assert service.mission_state is None
 
 
 def test_the_profile_definitions_are_loaded_when_none_are_given(service_factory):
     service, _ = service_factory(ObcService)
-    assert service.profile_machine.default is Profile.HOSTED
+    assert service.profile_machine.default is Profile.GROUND
 
 
 # ── boot ─────────────────────────────────────────────────────────────────────
@@ -264,11 +264,11 @@ def test_nothing_is_self_tested_before_a_profile_says_what_hardware_to_expect(ob
 def test_a_set_profile_command_becomes_an_apply_profile_action(obc):
     service, client, _ = obc
     service.on_start()
-    command(client, "set_profile", params={"profile": "EXPO"}, request_id="req_010")
+    command(client, "set_profile", params={"profile": "GROUND"}, request_id="req_010")
     assert host_commands(client)[-1] == {
         "timestamp": host_commands(client)[-1]["timestamp"],
         "action": "apply_profile",
-        "profile": "EXPO",
+        "profile": "GROUND",
         "request_id": "req_010",
         "ttl_minutes": None,
         "mission_label": None,
@@ -288,7 +288,7 @@ def test_a_set_profile_without_a_profile_name_asks_hostd_for_nothing(obc, caplog
 def test_entering_an_active_profile_walks_standby_deploy_nominal(obc):
     service, client, _ = obc
     service.on_start()
-    host_status(client, "DEMO")
+    host_status(client, "GROUND")
     assert service.mission.state is MissionState.DEPLOY
     report_in(client, *MISSION_SERVICES)
     assert service.mission.state is MissionState.NOMINAL
@@ -310,14 +310,14 @@ def test_the_status_carries_what_dhs_needs_to_open_a_mission(obc):
 def test_a_standby_profile_does_not_deploy(obc):
     service, client, _ = obc
     service.on_start()
-    host_status(client, "HOSTED")
+    host_status(client, "MAINTENANCE")
     assert service.mission.state is MissionState.STANDBY
 
 
 def test_leaving_an_active_profile_returns_to_standby(obc):
     service, client, _ = obc
-    bring_up(service, client, "EXPO")
-    host_status(client, "HOSTED")
+    bring_up(service, client, "GROUND")
+    host_status(client, "MAINTENANCE")
     assert service.mission.state is MissionState.STANDBY
 
 
@@ -326,7 +326,7 @@ def test_eps_is_not_waited_for_during_deploy(obc):
     # and its cadence in DEPLOY is longer than the timeout.
     service, client, _ = obc
     service.on_start()
-    host_status(client, "DEMO")
+    host_status(client, "GROUND")
     assert "eps" not in service._deploy.awaited_services
 
 
@@ -334,8 +334,8 @@ def test_switching_between_two_active_profiles_goes_back_through_deploy(obc):
     # DHS closes its mission on the way out, and the new profile's hardware has
     # not been self-tested yet.
     service, client, _ = obc
-    bring_up(service, client, "DEMO")
-    host_status(client, "EXPO")
+    bring_up(service, client, "GROUND")
+    host_status(client, "FLIGHT")
     assert service.mission.state is MissionState.DEPLOY
 
 
@@ -344,19 +344,19 @@ def test_a_profile_that_is_not_the_one_requested_does_not_deploy(obc, caplog):
     service.on_start()
     command(client, "set_profile", params={"profile": "FLIGHT"})
     with caplog.at_level("ERROR"):
-        host_status(client, "DEMO", requested="FLIGHT")
+        host_status(client, "GROUND", requested="FLIGHT")
     assert service.mission.state is MissionState.STANDBY
     assert "not the profile OBC asked for" in caplog.text
 
 
 def test_a_profile_running_before_obc_restarted_is_adopted(obc):
     # The retained host_status is how OBC recovers the running profile after
-    # `systemctl restart cubesat@obc` mid-demo, without disturbing the AP.
+    # `systemctl restart cubesat@obc` mid-demo, without disturbing the network.
     service, client, _ = obc
     service.on_start()
-    host_status(client, "EXPO")
+    host_status(client, "GROUND")
     assert service.mission.state is MissionState.DEPLOY
-    assert service.profile_machine.achieved is Profile.EXPO
+    assert service.profile_machine.achieved is Profile.GROUND
 
 
 def test_a_restart_request_is_relayed_to_hostd_and_nothing_more(obc):
@@ -459,20 +459,20 @@ def test_the_profile_cadence_scale_reaches_every_service_through_the_status(
     # One number in a profile reaches every subsystem through obc_status rather
     # than through a second copy of the cadence table. The scale is pinned here,
     # not read from the shipped profiles — see pinned_power.
-    cfg = pinned_power(profiles.load(), Profile.DIAG, governor="ondemand", cadence_scale=0.2)
+    cfg = pinned_power(profiles.load(), Profile.FLIGHT, governor="ondemand", cadence_scale=0.2)
     service, client = service_factory(
         ObcService, profiles=cfg, bus=FakeBus(), clock=clock, wall_clock=clock
     )
     service.on_start()
-    host_status(client, "DIAG")
+    host_status(client, "FLIGHT")
     assert status(client)["cadence_scale"] == 0.2
     assert service.cadence_scale == 0.2
 
 
 def test_a_host_status_that_says_nothing_new_republishes_without_deploying(obc):
     service, client, _ = obc
-    bring_up(service, client, "DEMO")
-    host_status(client, "DEMO")
+    bring_up(service, client, "GROUND")
+    host_status(client, "GROUND")
     assert service.mission.state is MissionState.NOMINAL
 
 
@@ -514,7 +514,7 @@ def test_obc_writes_no_file_and_restores_no_profile(
 def test_a_subsystem_that_never_reports_fails_the_bring_up(obc, caplog):
     service, client, clock = obc
     service.on_start()
-    host_status(client, "DEMO")
+    host_status(client, "GROUND")
     report_in(client, "adcs", "payload", "dhs")
     clock.advance(deploy.DEPLOY_TIMEOUT_SEC + 1)
     with caplog.at_level("ERROR"):
@@ -533,7 +533,7 @@ def test_a_silent_device_fails_the_bring_up(service_factory, clock, caplog):
     )
     service.on_start()
     with caplog.at_level("WARNING"):
-        host_status(client, "DEMO")
+        host_status(client, "GROUND")
         # Pending, not failed: the device may be mid-reset under the service
         # that has just been started. The verdict lands when the window closes.
         assert service.mission.state is MissionState.DEPLOY
@@ -547,7 +547,7 @@ def test_a_failed_bring_up_is_not_undone_by_a_healthy_battery(obc):
     # Charging the pack does not make a subsystem that never came up report in.
     service, client, clock = obc
     service.on_start()
-    host_status(client, "DEMO")
+    host_status(client, "GROUND")
     clock.advance(31.0)
     service.tick()
     assert service.mission.state is MissionState.SAFE
@@ -556,11 +556,11 @@ def test_a_failed_bring_up_is_not_undone_by_a_healthy_battery(obc):
 
 
 def test_the_bring_up_ignores_a_gnss_fix_it_never_gets(obc, caplog):
-    # DEMO and EXPO run indoors. Failing on a fix would send every indoor
+    # GROUND runs indoors. Failing on a fix would send every indoor
     # demonstration to SAFE.
     service, client, _ = obc
     service.on_start()
-    host_status(client, "DEMO")
+    host_status(client, "GROUND")
     with caplog.at_level("INFO"):
         report_in(client, *MISSION_SERVICES)
     assert service.mission.state is MissionState.NOMINAL
@@ -570,7 +570,7 @@ def test_the_bring_up_ignores_a_gnss_fix_it_never_gets(obc, caplog):
 def test_a_fix_that_does_arrive_is_recorded(obc, caplog):
     service, client, _ = obc
     service.on_start()
-    host_status(client, "DEMO")
+    host_status(client, "GROUND")
     client.deliver(TOPICS["adcs_status"], {"gnss": {"fix": True, "satellites": 23}})
     with caplog.at_level("INFO"):
         report_in(client, "payload", "dhs", "comms")
@@ -589,7 +589,7 @@ def test_dhs_reports_in_through_its_own_status_topic(obc):
     # failed bring-up in a profile that asked for one.
     service, client, _ = obc
     service.on_start()
-    host_status(client, "DEMO")
+    host_status(client, "GROUND")
     report_in(client, "adcs", "payload", "comms")
     assert service.mission.state is MissionState.DEPLOY
     client.deliver(TOPICS["dhs_status"], {"recording": True})
@@ -603,7 +603,7 @@ def test_a_heartbeat_is_not_evidence_that_the_hardware_answered(obc):
     # make DEPLOY pass for a cable knocked loose during re-assembly.
     service, client, _ = obc
     service.on_start()
-    host_status(client, "DEMO")
+    host_status(client, "GROUND")
     beat(client, "adcs", "payload", "dhs", "comms")
     assert service.mission.state is MissionState.DEPLOY
     assert service._deploy.silent == ("adcs", "comms", "dhs", "payload")
@@ -612,7 +612,7 @@ def test_a_heartbeat_is_not_evidence_that_the_hardware_answered(obc):
 def test_a_goodbye_during_deploy_is_not_a_report(obc):
     service, client, _ = obc
     service.on_start()
-    host_status(client, "DEMO")
+    host_status(client, "GROUND")
     beat(client, "comms", alive=False)
     assert "comms" in service._deploy.silent
 
@@ -762,12 +762,12 @@ def test_the_grace_expires_rather_than_hanging(obc, monkeypatch, caplog):
 
 
 def test_a_profile_with_no_recorder_is_not_waited_for(obc, monkeypatch):
-    # HOSTED never started DHS. Hanging until a service that was never launched
+    # MAINTENANCE never started DHS. Hanging until a service that was never launched
     # answers would leave the Pi running at under 10 % battery.
     monkeypatch.setattr(obc_service, "CRITICAL_FLUSH_GRACE_SEC", 30.0)
     service, client, _ = obc
     service.on_start()
-    host_status(client, "HOSTED")
+    host_status(client, "MAINTENANCE")
     battery(client, DYING)
     flush_thread(service, timeout=1.0)
     assert host_commands(client)[-1]["action"] == "poweroff"
@@ -792,7 +792,7 @@ def test_nothing_leaves_critical(obc, monkeypatch):
     command(client, "safe_mode")
     # Not even a profile change: an active profile arriving now would otherwise
     # walk a satellite that is powering off back into a bring-up.
-    host_status(client, "EXPO")
+    host_status(client, "GROUND")
     battery(client, 95.0, external_power=True)
     assert service.mission.state is MissionState.CRITICAL
     assert service._deploy is None
@@ -848,18 +848,18 @@ def test_a_subsystem_that_goes_quiet_drops_the_state_to_safe(obc):
 
 
 def test_recover_in_a_standby_profile_lands_in_standby_not_nominal(obc):
-    # The first `recover` ever sent to the hardware landed a HOSTED satellite
+    # The first `recover` ever sent to the hardware landed a desk satellite
     # in NOMINAL — a "flying" state on a desk that asked for silence, beaconing
     # every minute. Recovery honours the profile's mission mode.
     service, client, _ = obc
     service.on_start()
-    host_status(client, "HOSTED")
+    host_status(client, "MAINTENANCE")
     assert service.mission.state is MissionState.STANDBY
-    beat(client, "comms", alive=False)
+    beat(client, "eps", alive=False)
     service.tick()
     assert service.mission.state is MissionState.SAFE
 
-    beat(client, "comms")  # the subsystem is back; only the latch remains
+    beat(client, "eps")  # the subsystem is back; only the latch remains
     command(client, "recover")
 
     assert service.mission.state is MissionState.STANDBY
@@ -916,7 +916,7 @@ def test_the_status_names_what_the_profile_watches(obc):
     # started it" from "expected and silent": without this list a dashboard has
     # to guess, and both guesses are wrong somewhere.
     service, client, _ = obc
-    bring_up(service, client, "DEMO")
+    bring_up(service, client, "GROUND")
     assert status(client)["subsystems"] == {
         "watched": ["adcs", "comms", "dhs", "eps", "payload"],
         "lost": [],
@@ -925,7 +925,7 @@ def test_the_status_names_what_the_profile_watches(obc):
 
 def test_a_lost_subsystem_is_named_in_the_status(obc):
     service, client, _ = obc
-    bring_up(service, client, "DEMO")
+    bring_up(service, client, "GROUND")
     beat(client, "adcs", alive=False)
     assert status(client)["status"] == "SAFE"
     assert status(client)["subsystems"]["lost"] == ["adcs"]
@@ -953,31 +953,15 @@ def test_a_lost_subsystem_is_not_recovered_by_the_battery(obc):
 
 def test_a_new_profile_clears_the_latched_fault(obc):
     # The subsystems that failed are not the ones the new profile asked for.
-    # MAINTENANCE, not HOSTED: HOSTED still asks for COMMS, so a dead radio is
-    # a real fault there and would not clear.
+    # MAINTENANCE stops COMMS for the Heltec's reflash, so a dead radio is no
+    # longer a fault there.
     service, client, _ = obc
-    bring_up(service, client, "DEMO")
+    bring_up(service, client, "GROUND")
     beat(client, "comms", alive=False)
     assert service.mission.state is MissionState.SAFE
     host_status(client, "MAINTENANCE")
     assert service.mission.state is MissionState.STANDBY
     assert service._fault_latched is False
-
-
-def test_hosted_still_watches_the_radio_it_asks_for(obc):
-    # HOSTED runs COMMS so the satellite stays reachable over LoRa, which makes
-    # a dead COMMS a real fault on the desk too: switching home must not read
-    # as the fault having been repaired.
-    service, client, clock = obc
-    bring_up(service, client, "DEMO")
-    beat(client, "comms", alive=False)
-    assert service.mission.state is MissionState.SAFE
-    host_status(client, "HOSTED")
-    for _ in range(5):
-        clock.advance(10.0)
-        beat(client, "eps")
-        service.tick()
-    assert service.mission.state is MissionState.SAFE
 
 
 # ── the tick ─────────────────────────────────────────────────────────────────
@@ -1002,7 +986,7 @@ def test_the_tick_falls_back_to_the_default_profile_when_the_ttl_expires(obc):
     assert host_commands(client)[-1] == {
         "timestamp": host_commands(client)[-1]["timestamp"],
         "action": "apply_profile",
-        "profile": "HOSTED",
+        "profile": "GROUND",
         "request_id": None,
         "ttl_minutes": None,
         "mission_label": None,
@@ -1033,7 +1017,7 @@ def test_low_power_asks_hostd_to_drop_the_cpu_governor(obc):
     # LOW_POWER is not a label. The governor is one of the knobs that makes it
     # mean something measurable.
     service, client, _ = obc
-    bring_up(service, client, "DEMO")
+    bring_up(service, client, "GROUND")
     battery(client, THROTTLED)
     assert governors(client) == ["powersave"]
 
@@ -1043,12 +1027,12 @@ def test_recovery_restores_the_profile_s_own_governor(service_factory, clock):
     # after LOW_POWER, rather than the hardcoded default: restoring `ondemand`
     # would quietly undo the profile. `performance` is pinned by the test — no
     # shipped profile has to keep asking for it for this to stay a real check.
-    cfg = pinned_power(profiles.load(), Profile.DIAG, governor="performance", cadence_scale=1.0)
+    cfg = pinned_power(profiles.load(), Profile.FLIGHT, governor="performance", cadence_scale=1.0)
     service, client = service_factory(
         ObcService, profiles=cfg, bus=FakeBus(), clock=clock, wall_clock=clock
     )
     service.on_start()
-    host_status(client, "DIAG")
+    host_status(client, "FLIGHT")
     report_in(client, "adcs", "payload", "dhs")
     battery(client, THROTTLED)
     battery(client, RECOVERED)
@@ -1060,7 +1044,7 @@ def test_the_governor_is_restored_even_when_safe_came_in_between(obc):
     # goes LOW_POWER -> SAFE, and the recovery from there never passes back
     # through LOW_POWER.
     service, client, _ = obc
-    bring_up(service, client, "DEMO")
+    bring_up(service, client, "GROUND")
     battery(client, THROTTLED)
     battery(client, SAVED)
     battery(client, RECOVERED)
@@ -1088,9 +1072,9 @@ def test_a_profile_change_leaves_the_governor_to_apply_profile(obc):
     # apply_profile already carries the new profile's governor, so a set_governor
     # on the way out would be a second, racing source of truth.
     service, client, _ = obc
-    bring_up(service, client, "DEMO")
+    bring_up(service, client, "GROUND")
     battery(client, THROTTLED)
-    host_status(client, "EXPO")
+    host_status(client, "FLIGHT")
     report_in(client, *MISSION_SERVICES)
     assert governors(client) == ["powersave"]
     assert service._governor_lowered is False
@@ -1115,7 +1099,7 @@ def test_a_flat_satellite_plugged_in_at_a_desk_is_not_powered_off(obc, monkeypat
     # recovery gesture would brick the unit until someone pulled the plug.
     monkeypatch.setattr(obc_service, "CRITICAL_FLUSH_GRACE_SEC", 0.05)
     service, client, _ = obc
-    bring_up(service, client, "EXPO")
+    bring_up(service, client, "GROUND")
     battery(client, SAVED)
     assert service.mission.state is MissionState.SAFE
     battery(client, DYING, external_power=True)
@@ -1126,7 +1110,7 @@ def test_a_flat_satellite_plugged_in_at_a_desk_is_not_powered_off(obc, monkeypat
 def test_a_charger_that_stopped_charging_does_not_suppress_the_power_off(obc, monkeypatch):
     monkeypatch.setattr(obc_service, "CRITICAL_FLUSH_GRACE_SEC", 0.05)
     service, client, _ = obc
-    bring_up(service, client, "EXPO")
+    bring_up(service, client, "GROUND")
     # A charger that has genuinely stopped moves both slopes: the pack is now
     # supplying the load, so its terminal voltage falls with the charge. The
     # gauge's model drifting downwards on its own is a different case, and it
@@ -1158,10 +1142,10 @@ def test_relabelling_a_running_profile_updates_the_status(obc):
 
 # ── resuming an interrupted trip (W11) ───────────────────────────────────────
 #
-# The failure this closes: a reset mid-trip brings the satellite up in HOSTED,
-# where DHS, ADCS and PAYLOAD never start, and nothing says so — STANDBY has no
-# beacon row. The rule itself is unit-tested in test_resume.py; what these test
-# is the wiring, which is where the two halves of the evidence meet.
+# The failure this closes: a reset mid-trip brings the satellite up in GROUND,
+# where nothing is recorded and the beacon is off, and nothing says so. The
+# rule itself is unit-tested in test_resume.py; what these test is the wiring,
+# which is where the two halves of the evidence meet.
 
 RESUMES = config.RESUME_MAX_CONSECUTIVE
 SETTLE = config.RESUME_SETTLE_SEC
@@ -1181,8 +1165,8 @@ def interrupted(clock, profile="FLIGHT", minutes_left=590, **fields):
 
 
 def boot_into(client, clock, **fields):
-    """A boot: HOSTD came up in HOSTED and nothing has asked for anything."""
-    host_status(client, "HOSTED", boot=True, previous=interrupted(clock, **fields))
+    """A boot: HOSTD came up in GROUND and nothing has asked for anything."""
+    host_status(client, "GROUND", boot=True, previous=interrupted(clock, **fields))
 
 
 def applies(client):
@@ -1269,11 +1253,11 @@ def test_an_eps_message_without_the_mains_pin_is_not_evidence(obc):
 
 
 def test_an_ordinary_desk_reboot_says_nothing_at_all(obc):
-    # HOSTED interrupted by a reboot is not news, and airtime on a shared mesh
+    # GROUND interrupted by a reboot is not news, and airtime on a shared mesh
     # is not free — so there is nothing for COMMS to transmit.
     service, client, clock = obc
     service.on_start()
-    boot_into(client, clock, profile="HOSTED")
+    boot_into(client, clock, profile="GROUND")
     assert status(client)["boot"] == {
         "at": clock.now,
         "previous": None,
@@ -1297,7 +1281,7 @@ def test_a_human_who_has_already_chosen_is_not_argued_with(obc):
     # operator typing `profile hosted` on arrival.
     service, client, clock = obc
     service.on_start()
-    host_status(client, "HOSTED", boot=False, previous=interrupted(clock))
+    host_status(client, "GROUND", boot=False, previous=interrupted(clock))
     battery(client, 62.0, external_power=False)
     assert applies(client) == []
 
@@ -1372,8 +1356,8 @@ def test_the_mission_row_records_that_this_run_was_resumed(obc):
     assert status(client)["mission_label"] == "walk to work"
 
     # And a profile asked for afterwards is a command again.
-    command(client, "set_profile", params={"profile": "DEMO"})
-    host_status(client, "DEMO")
+    command(client, "set_profile", params={"profile": "GROUND"})
+    host_status(client, "GROUND")
     assert status(client)["mission_start_reason"] == "command"
 
 
@@ -1402,3 +1386,150 @@ def test_a_resumed_trip_says_so_on_obc_status(obc):
         "resumed": True,
         "reason": None,
     }
+
+
+# ── boot_settled ─────────────────────────────────────────────────────────────
+
+
+def test_a_boot_that_keeps_the_default_tells_hostd_it_is_settled(obc):
+    # Until then HOSTD keeps the interrupted run on the card, and an OBC
+    # restarted later would re-ask the question on hours-old evidence.
+    service, client, clock = obc
+    service.on_start()
+    boot_into(client, clock)
+    assert host_actions(client, "boot_settled") == []
+
+    battery(client, 62.0, external_power=True)
+
+    assert len(host_actions(client, "boot_settled")) == 1
+
+
+def test_a_resume_needs_no_boot_settled(obc):
+    # The apply it asks for is a non-boot apply, which settles both by itself.
+    service, client, clock = obc
+    service.on_start()
+    boot_into(client, clock)
+    battery(client, 62.0, external_power=False)
+    assert applies(client)[-1]["resume"] is True
+    assert host_actions(client, "boot_settled") == []
+
+
+# ── the eps_status that arrived before host_status ───────────────────────────
+
+
+def stamped_battery(client, clock, age, external_power=False):
+    client.deliver(
+        TOPICS["eps_status"],
+        {
+            "timestamp": clock.now - age if age is not None else "yesterday",
+            "voltage": 3.9,
+            "voltage_median": 3.9,
+            "external_power": external_power,
+            "voltage_rate": -100.0,
+        },
+    )
+
+
+def test_an_eps_status_from_this_boot_is_evidence_at_once(obc):
+    # The retained eps_status usually reaches OBC before host_status does;
+    # waiting for the next one could take as long as the evidence timeout.
+    service, client, clock = obc
+    service.on_start()
+    stamped_battery(client, clock, age=5.0)
+    boot_into(client, clock)
+    assert applies(client)[-1]["profile"] == "FLIGHT"
+
+
+@pytest.mark.parametrize(
+    "age", [obc_service.EPS_EVIDENCE_MAX_AGE_SEC + 1.0, -60.0, None]
+)
+def test_an_eps_status_from_before_the_boot_is_not_evidence(obc, age):
+    # mosquitto may persist retained messages across its own restart: the one
+    # it holds can describe the moment the pack was unplugged for the trip.
+    service, client, clock = obc
+    service.on_start()
+    stamped_battery(client, clock, age=age)
+    boot_into(client, clock)
+    assert applies(client) == []
+    assert status(client)["boot"] is None
+
+
+# ── reboot ───────────────────────────────────────────────────────────────────
+
+
+class FakeTimer:
+    made = []
+
+    def __init__(self, delay, function, args=()):
+        self.delay, self.function, self.args = delay, function, args
+        self.daemon = False
+        self.started = False
+        FakeTimer.made.append(self)
+
+    def start(self):
+        self.started = True
+
+    def fire(self):
+        self.function(*self.args)
+
+
+@pytest.fixture
+def timers(monkeypatch):
+    FakeTimer.made = []
+    monkeypatch.setattr(obc_service.threading, "Timer", FakeTimer)
+    return FakeTimer.made
+
+
+def test_a_reboot_waits_long_enough_for_comms_to_answer(obc, timers):
+    # A reboot that took the answer down with it would be the silence the
+    # operator cannot tell from a command that never arrived.
+    service, client, _ = obc
+    bring_up(service, client)
+
+    command(client, "reboot", request_id="req_42")
+
+    assert len(timers) == 1
+    assert timers[0].delay == obc_service.REBOOT_DELAY_SEC
+    assert timers[0].started and timers[0].daemon
+    assert host_actions(client, "reboot") == []
+
+    timers[0].fire()
+
+    relayed = host_actions(client, "reboot")
+    assert relayed == [{
+        "timestamp": relayed[0]["timestamp"],
+        "action": "reboot",
+        "request_id": "req_42",
+        "params": {"reason": "ground command"},
+    }]
+
+
+def test_a_second_reboot_while_one_is_pending_is_ignored(obc, timers):
+    service, client, _ = obc
+    bring_up(service, client)
+    command(client, "reboot")
+    command(client, "reboot")
+    assert len(timers) == 1
+
+
+def test_a_reboot_changes_nothing_else(obc, timers):
+    # No profile, no mission state: every boot lands in GROUND by itself.
+    service, client, _ = obc
+    bring_up(service, client)
+    command(client, "reboot")
+    assert service.mission.state is MissionState.NOMINAL
+    assert applies(client) == []
+
+
+def test_a_profile_arriving_in_critical_does_not_deploy(obc):
+    # CRITICAL is on its way to powering the host off: a profile HOSTD applied
+    # meanwhile changes what is watched, never the state.
+    service, client, _ = obc
+    service.on_start()
+    service.mission.fire("enter_critical")
+    assert service.mission.state is MissionState.CRITICAL
+
+    host_status(client, "GROUND")
+
+    assert service.mission.state is MissionState.CRITICAL
+    assert service._deploy is None

@@ -28,7 +28,7 @@ THROTTLED = power_policy.LOW_POWER_VOLTS - STEP
 SAVED = power_policy.SAFE_VOLTS - STEP
 DYING = power_policy.CRITICAL_VOLTS - STEP
 
-#: What DEMO, EXPO and FLIGHT all ask for.
+#: What GROUND and FLIGHT both ask for.
 MISSION_SERVICES = ("adcs", "payload", "dhs", "comms")
 
 STATUS_PAYLOADS = {
@@ -184,14 +184,14 @@ def test_a_profile_switch_from_the_ground_brings_the_satellite_up(
     wait_for_state(client, MissionState.STANDBY.value)
     assert client.payloads(TOPICS["obc_status"])[-1]["profile"] is None
 
-    # 2. `cubesat profile expo`, or the same command over LoRa.
-    client.deliver(TOPICS["command"], {"command": "set_profile", "params": {"profile": "EXPO"},
+    # 2. `cubesat profile ground`, or the same command over LoRa.
+    client.deliver(TOPICS["command"], {"command": "set_profile", "params": {"profile": "GROUND"},
                                        "request_id": "req_010"})
     assert until(lambda: host_actions(client, "apply_profile"))
-    assert host_actions(client, "apply_profile")[-1]["profile"] == "EXPO"
+    assert host_actions(client, "apply_profile")[-1]["profile"] == "GROUND"
 
     # 3. HOSTD did the work and reports what it achieved.
-    hostd_says(client, "EXPO")
+    hostd_says(client, "GROUND")
     wait_for_state(client, MissionState.DEPLOY.value)
 
     # 4. Each subsystem's own heartbeat is the proof it came up.
@@ -200,12 +200,12 @@ def test_a_profile_switch_from_the_ground_brings_the_satellite_up(
 
     # 5. The one retained message carries everything DHS needs to open a mission.
     status = client.payloads(TOPICS["obc_status"])[-1]
-    assert status["profile"] == "EXPO"
-    # Read from the profile rather than spelled out: what EXPO permits is the
+    assert status["profile"] == "GROUND"
+    # Read from the profile rather than spelled out: what GROUND permits is the
     # profile file's decision and legitimately changed (to `none`, on
     # 2026-09-01, when recording became FLIGHT's privilege). What this test is
     # for is that the value reaches DHS on this one retained message.
-    assert status["persistence"] == profiles.load().get(Profile.EXPO).persistence.value
+    assert status["persistence"] == profiles.load().get(Profile.GROUND).persistence.value
     assert status["cadence_scale"] == 1.0
 
     # 6. SAFE from the ground, and back with a recover — the pair of commands
@@ -231,7 +231,7 @@ def test_a_bring_up_that_never_completes_ends_in_safe(service_factory, monkeypat
     service, client, thread = launch(service_factory, monkeypatch, clock)
     wait_for_state(client, MissionState.STANDBY.value)
 
-    hostd_says(client, "DEMO")
+    hostd_says(client, "GROUND")
     wait_for_state(client, MissionState.DEPLOY.value)
     report_in(client, "adcs", "payload", "dhs")
     with caplog.at_level("ERROR"):
@@ -278,7 +278,7 @@ def test_a_draining_battery_descends_and_finally_powers_the_host_off(
 def test_mains_at_a_desk_brings_a_throttled_satellite_back(service_factory, monkeypatch):
     service, client, thread = launch(service_factory, monkeypatch)
     wait_for_state(client, MissionState.STANDBY.value)
-    hostd_says(client, "EXPO")
+    hostd_says(client, "GROUND")
     report_in(client, *MISSION_SERVICES)
     wait_for_state(client, MissionState.NOMINAL.value)
 
@@ -288,7 +288,7 @@ def test_mains_at_a_desk_brings_a_throttled_satellite_back(service_factory, monk
     # A state change happens inside a mission; it does not end one, so the
     # profile and the label are untouched by the round trip.
     wait_for_state(client, MissionState.NOMINAL.value)
-    assert client.payloads(TOPICS["obc_status"])[-1]["profile"] == "EXPO"
+    assert client.payloads(TOPICS["obc_status"])[-1]["profile"] == "GROUND"
     shut_down(service, thread)
 
 
@@ -316,13 +316,13 @@ def test_a_profile_ttl_expires_on_its_own_and_asks_for_the_default(
 
     wait_out(clock, client, 70.0)
     assert until(
-        lambda: any(a["profile"] == "HOSTED" for a in host_actions(client, "apply_profile"))
+        lambda: any(a["profile"] == "GROUND" for a in host_actions(client, "apply_profile"))
     ), "the expiry never asked for the default profile"
 
-    # HOSTD does as it is told; the satellite goes idle rather than staying in a
-    # mission it no longer has a profile for.
-    hostd_says(client, "HOSTED")
-    wait_for_state(client, MissionState.STANDBY.value)
+    # HOSTD does as it is told, and GROUND brings the subsystems up again under
+    # the profile that is now applied — no longer the expired one.
+    hostd_says(client, "GROUND")
+    wait_for_state(client, MissionState.DEPLOY.value)
     shut_down(service, thread)
 
 
@@ -332,7 +332,7 @@ def test_a_subsystem_dying_ungracefully_is_noticed_within_milliseconds(
     # The MQTT last will, not three missed heartbeats.
     service, client, thread = launch(service_factory, monkeypatch)
     wait_for_state(client, MissionState.STANDBY.value)
-    hostd_says(client, "DIAG")
+    hostd_says(client, "FLIGHT")
     report_in(client, "adcs", "payload", "dhs", "comms")
     wait_for_state(client, MissionState.NOMINAL.value)
 
@@ -370,7 +370,7 @@ def test_coming_home_with_a_flat_pack_and_plugging_in_recovers(service_factory, 
 
 def test_a_reset_on_a_walk_puts_the_trip_back_together(service_factory, monkeypatch):
     # The scenario W11 exists for, through the real run loop: an hour into a
-    # walk something reboots the Pi. HOSTD comes up in HOSTED, as it always
+    # walk something reboots the Pi. HOSTD comes up in GROUND, as it always
     # does, and what happens next is decided by a measurement — no mains — not
     # by the file that names the profile.
     clock = Clock()
@@ -379,7 +379,7 @@ def test_a_reset_on_a_walk_puts_the_trip_back_together(service_factory, monkeypa
 
     hostd_says(
         client,
-        "HOSTED",
+        "GROUND",
         boot=True,
         previous={
             "profile": "FLIGHT",
@@ -418,14 +418,14 @@ def test_a_reset_on_a_walk_puts_the_trip_back_together(service_factory, monkeypa
 
 def test_a_reset_at_a_desk_comes_up_reachable(service_factory, monkeypatch):
     # The other half, and the one the whole design protects: the same file, the
-    # same interrupted FLIGHT, and mains present. It stays in HOSTED with SSH.
+    # same interrupted FLIGHT, and mains present. It stays in GROUND with SSH.
     clock = Clock()
     service, client, thread = launch(service_factory, monkeypatch, clock=clock)
     wait_for_state(client, MissionState.STANDBY.value)
 
     hostd_says(
         client,
-        "HOSTED",
+        "GROUND",
         boot=True,
         previous={
             "profile": "FLIGHT",
@@ -439,4 +439,7 @@ def test_a_reset_at_a_desk_comes_up_reachable(service_factory, monkeypatch):
     assert until(lambda: client.payloads(TOPICS["obc_status"])[-1].get("boot") is not None)
     assert host_actions(client, "apply_profile") == []
     assert client.payloads(TOPICS["obc_status"])[-1]["boot"]["reason"] == "mains"
+    # A verdict that did not resume settles the boot, so the last profile file
+    # can be written again.
+    assert until(lambda: host_actions(client, "boot_settled"))
     shut_down(service, thread)

@@ -22,7 +22,8 @@ link off meant losing the recording. Do not move persistence back here.
 which *link* a command arrived on — OBC, PAYLOAD and COMMS itself handle a
 command relayed off the radio exactly as they handle one a laptop published on
 the LAN. That is what makes ``FLIGHT`` recoverable: Wi-Fi is down, there is no
-SSH, and ``profile hosted`` typed into a Meshtastic phone app is the way back.
+SSH, and ``profile ground`` — or ``reboot`` — typed into a Meshtastic phone app
+is the way back.
 If the command was addressed to COMMS it comes back around the loop as an
 ordinary MQTT message and is handled there.
 
@@ -69,7 +70,7 @@ there the radio is not merely quiet — it is not part of the mission.
 going-down beacon, so *every profile that runs COMMS answers the commands it
 accepts*. The flag governs one thing: whether state goes out on a schedule,
 unasked. Three instances inside five minutes on 2026-09-02 are why, all in
-``DEMO``, where the profile's own default is quiet: ``!sys`` was answered from
+what was then ``DEMO``, where the profile's own default is quiet: ``!sys`` was answered from
 the caches and the answer dropped; ``!photo`` took a photograph and said nothing;
 and ``!beacon off`` had its own confirmation dropped by the flag it had just
 set, which makes "the transmitter is off now" and "the command never arrived"
@@ -148,6 +149,8 @@ from cubesat.hal.interfaces import Radio, RadioMessage
 GET_TELEMETRY = "get_telemetry"
 SET_COMMS_CONFIG = "set_comms_config"
 TAKE_PHOTO = "take_photo"
+#: Relayed like any other command, but answered at once — see ``_relay_compact``.
+REBOOT = "reboot"
 
 #: How much of a rejected uplink is quoted in the log. Truncating *here* is fine
 #: and truncating a payload is not: this is a line for a human about something
@@ -448,7 +451,7 @@ class CommsService(Service):
         things bound it:
 
         * **Only when something resumable was interrupted.** ``previous`` is
-          null for an ordinary reboot in ``HOSTED``, and a desk reboot is not
+          null for an ordinary reboot in ``GROUND``, and a desk reboot is not
           worth a shared mesh's airtime.
         * **Once per report.** Keyed on the report's own ``at``, so the retained
           ``obc_status`` arriving again on a reconnect does not re-transmit it.
@@ -599,7 +602,7 @@ class CommsService(Service):
         self._downlink = self._downlink_for(profile)
         # Entering a profile resets what the ground last asked for to that
         # profile's own starting state (2026-09-01). It has to work this way
-        # round: `DEMO` says "listen, do not beacon", and a request carried over
+        # round: `GROUND` says "listen, do not beacon", and a request carried over
         # from the trip before would make that setting true only until the first
         # time anybody ever turned the beacon on.
         #
@@ -627,7 +630,7 @@ class CommsService(Service):
         except ProfileError:
             # A profile OBC knows about and this profiles.yaml does not. The
             # conservative direction is silence: transmitting under an envelope
-            # nobody has defined is how EXPO's radio ends up on in MAINTENANCE.
+            # nobody has defined is how GROUND's radio ends up on in MAINTENANCE.
             self.log.warning(
                 "profile %s is not defined here; no downlink permitted", profile.value
             )
@@ -730,6 +733,7 @@ class CommsService(Service):
         """
         if not self.lora_listening:
             return
+        self._mesh.revive()
         for message in self._mesh.receive():
             if message.channel != self._command_channel:
                 self._refuse_uplink(message)
@@ -738,7 +742,7 @@ class CommsService(Service):
             # because the profiles where the radio matters are the ones that
             # persist least: the walk of 2026-09-05 proved the private channel
             # is relayed by a foreign node (docs/hardware-heltec-lora32-v4.md),
-            # and it had to be proved from meshview, because ``HOSTED`` writes
+            # and it had to be proved from meshview, because the desk profile writes
             # no ``radio_log`` and this line carried only the sender and SNR.
             # 0 means heard directly; "not reported" means the node sent
             # neither hop field, which is not the same as zero.
@@ -778,8 +782,8 @@ class CommsService(Service):
         order is the whole point of this method existing rather than a check
         further down. ``comms_radio`` is not a private surface: the dashboard's
         live Radio Link Log renders it — found on 2026-09-02, when a line typed
-        into the public primary channel turned up in the widget — ``EXPO`` puts
-        that dashboard in front of a room, and in ``FLIGHT`` and ``DIAG`` DHS
+        into the public primary channel turned up in the widget — ``GROUND`` puts
+        that dashboard in front of a room, and in ``FLIGHT`` DHS
         writes those rows into ``radio_log`` on the card, from where they travel
         inside a mission export. Publishing a stranger's chat would mean
         displaying it to an audience and archiving it in our own flight record.
@@ -863,7 +867,16 @@ class CommsService(Service):
         # `beacon on` came back as `re=set_comms_config` until 2026-09-03, which
         # asks a person on a phone to translate our vocabulary back into theirs
         # before they can believe the answer.
-        self._schedule_ack(translated.verb, reads_photo=translated.command == TAKE_PHOTO)
+        #
+        # ``reboot`` is answered now rather than in ACK_DELAY_SEC: its outcome
+        # is this service going away, so there is no later in which to read it.
+        # OBC waits REBOOT_DELAY_SEC before asking HOSTD precisely so that this
+        # reply, sent in the same wake, is on the air first.
+        self._schedule_ack(
+            translated.verb,
+            reads_photo=translated.command == TAKE_PHOTO,
+            immediate=translated.command == REBOOT,
+        )
 
     def _schedule_ack(
         self,
@@ -874,6 +887,7 @@ class CommsService(Service):
         extra: dict[str, str] | None = None,
         query: bool = False,
         reads_photo: bool = False,
+        immediate: bool = False,
     ) -> None:
         """One out-of-schedule beacon, ``ACK_DELAY_SEC`` from now, saying ``re=``.
 
@@ -907,7 +921,7 @@ class CommsService(Service):
         self._pending_acks.append(
             _Ack(
                 re=re,
-                due=self._clock() + (0.0 if query else ACK_DELAY_SEC),
+                due=self._clock() + (0.0 if query or immediate else ACK_DELAY_SEC),
                 fields=fields,
                 collapses=query,
                 photo_since=time.time() if reads_photo else None,
@@ -1118,7 +1132,7 @@ class CommsService(Service):
         meant to be the readable answer to "when does this thing talk?".
 
         Deliberately **not** scaled by the profile's ``cadence_scale``. That
-        number exists so ``DIAG`` can poll sensors faster; airtime on a shared
+        number exists so a profile can poll sensors faster; airtime on a shared
         duty-cycle-limited mesh is not ours to speed up because a bench session
         would like more data.
         """

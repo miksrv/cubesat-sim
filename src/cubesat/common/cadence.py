@@ -5,9 +5,9 @@ One table instead of a hardcoded ``time.sleep`` in every service, because
 it is entered. The table lives in ``config/config.yaml``; this module is the
 lookup with its fallbacks.
 
-A profile may additionally scale every interval — ``DIAG`` runs everything
-faster than nominal to shake out hardware, and it does so with one number in
-``profiles.yaml`` rather than a second copy of this table.
+A profile may additionally scale every interval with one number in
+``profiles.yaml`` (``power.cadence_scale``) rather than a second copy of this
+table.
 """
 
 from __future__ import annotations
@@ -28,7 +28,8 @@ def interval_for(
 
     ``scale`` comes from the active profile (``power.cadence_scale``); values
     below 1 poll faster. A resolved interval of 0 means "do not poll at all" —
-    used for the radio in ``SAFE`` — and is returned unscaled.
+    no row uses it today; the radio's ``SAFE`` row was 0 until that turned out
+    to be a defect — and is returned unscaled.
     """
     table = config.CADENCE.get(service, {})
     raw = None

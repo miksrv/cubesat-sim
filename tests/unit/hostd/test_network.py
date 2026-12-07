@@ -216,6 +216,135 @@ def test_a_refused_mdns_stop_is_as_quiet_as_a_failed_one():
     assert network.apply(NetworkSpec(mode=NetworkMode.CLIENT)).errors == ()
 
 
-def test_the_published_network_object_is_the_three_documented_fields():
-    state = NetworkState(mode="ap", ssid="cubesat", clients=2, errors=("x",))
-    assert state.as_dict() == {"mode": "ap", "ssid": "cubesat", "clients": 2}
+def test_the_published_network_object_is_the_four_documented_fields():
+    state = NetworkState(mode="ap", ssid="cubesat", clients=2, errors=("x",), fallback=True)
+    assert state.as_dict() == {"mode": "ap", "ssid": "cubesat", "clients": 2, "fallback": True}
+
+
+# ── a client that falls back to being the network ───────────────────────────
+
+STATE_QUERY = ("nmcli", "-g", "GENERAL.STATE", "device", "show")
+FALLBACK = NetworkSpec(mode=NetworkMode.CLIENT, fallback=AP_CONNECTION, fallback_after_sec=10.0)
+
+
+class FakeTime:
+    """A monotonic clock that only moves when the code sleeps."""
+
+    def __init__(self) -> None:
+        self.now = 0.0
+        self.sleeps: list[float] = []
+
+    def clock(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.sleeps.append(seconds)
+        self.now += seconds
+
+
+def build_timed(**kwargs):
+    executor = ScriptedExecutor(**kwargs)
+    time = FakeTime()
+    network = Network(executor, Allowlist(), clock=time.clock, sleep=time.sleep)
+    return network, executor, time
+
+
+def raised_ap(executor) -> bool:
+    return any(call[:3] == ("nmcli", "connection", "up") for call in executor.calls)
+
+
+def test_a_client_already_on_a_network_never_raises_its_access_point():
+    network, executor, time = build_timed(outputs={STATE_QUERY: "100 (connected)\n"})
+    state = network.apply(FALLBACK)
+
+    assert state.mode == "client"
+    assert state.fallback is False
+    assert not raised_ap(executor)
+    # Asked once, answered at once: no poll interval spent on the happy path.
+    assert time.sleeps == []
+
+
+def test_a_client_that_joins_during_the_window_stays_a_client():
+    answers = iter(["30 (disconnected)\n", "70 (connecting)\n", "100 (connected)\n"])
+
+    class Joining(ScriptedExecutor):
+        def run(self, argv, *, timeout=0):
+            if tuple(argv[:5]) == STATE_QUERY:
+                from cubesat.hostd.executor import Result
+
+                self.calls.append(tuple(argv))
+                return Result(tuple(argv), 0, next(answers))
+            return super().run(argv, timeout=timeout)
+
+    executor = Joining()
+    time = FakeTime()
+    state = Network(executor, Allowlist(), clock=time.clock, sleep=time.sleep).apply(FALLBACK)
+
+    assert state.mode == "client"
+    assert not raised_ap(executor)
+    assert len(time.sleeps) == 2
+
+
+def test_no_network_within_the_window_raises_the_fallback_access_point(caplog):
+    network, executor, time = build_timed(
+        outputs={
+            STATE_QUERY: "30 (disconnected)\n",
+            SSID_QUERY: "cubesat\n",
+            ("iw",): TWO_STATIONS,
+        }
+    )
+    with caplog.at_level("WARNING"):
+        state = network.apply(FALLBACK)
+
+    assert state.mode == "ap"
+    assert state.fallback is True
+    assert state.ssid == "cubesat"
+    assert state.clients == 2
+    assert state.errors == ()
+    assert ("nmcli", "connection", "up", AP_CONNECTION, "ifname", "wlan0") in executor.calls
+    # The window was waited out, and no longer.
+    assert time.now >= FALLBACK.fallback_after_sec
+    assert time.now < FALLBACK.fallback_after_sec + 2.0 + 0.001
+    assert "raising access point" in caplog.text
+
+
+def test_a_failed_state_query_counts_as_not_connected():
+    network, executor, _ = build_timed(
+        fails=[STATE_QUERY], outputs={SSID_QUERY: "cubesat\n", ("iw",): ""}
+    )
+    assert network.apply(FALLBACK).mode == "ap"
+
+
+def test_an_unreadable_state_counts_as_not_connected():
+    network, _, _ = build_timed(
+        outputs={STATE_QUERY: "connected\n", SSID_QUERY: "cubesat\n", ("iw",): ""}
+    )
+    assert network.apply(FALLBACK).fallback is True
+
+
+def test_a_fallback_access_point_that_does_not_come_up_is_an_error():
+    network, _, _ = build_timed(
+        outputs={STATE_QUERY: "30 (disconnected)\n"},
+        fails=[("nmcli", "connection", "up")],
+    )
+    state = network.apply(FALLBACK)
+
+    assert state.mode == UNKNOWN_MODE
+    assert state.fallback is True
+    assert any("connection up" in error for error in state.errors)
+
+
+def test_a_client_without_a_fallback_does_not_wait_at_all():
+    network, executor, time = build_timed(outputs={STATE_QUERY: "30 (disconnected)\n"})
+    state = network.apply(NetworkSpec(mode=NetworkMode.CLIENT))
+
+    assert state.mode == "client"
+    assert not any(call[:5] == STATE_QUERY for call in executor.calls)
+    assert time.sleeps == []
+
+
+def test_the_mock_host_reports_itself_connected():
+    # Otherwise every apply of GROUND on a laptop would sit out the whole
+    # window and raise a pretend access point.
+    network = Network(RecordingExecutor(), Allowlist())
+    assert network.apply(FALLBACK).mode == "client"

@@ -23,9 +23,17 @@ off it, and the field is exactly where there is no other way in. Now
 NetworkManager stores it root-only at 0600 where a password belongs, and a
 profile names it. HOSTD raises a name and reports what came up.
 
+**A client may fall back to being the network** (2026-12-04). ``GROUND`` joins
+whatever NetworkManager remembers and, when nothing has connected within the
+profile's ``fallback_after_sec``, raises its access point instead — the
+satellite switched on somewhere new is then reachable at the address on its
+sticker rather than nowhere. The wait is a poll of the interface's own state,
+and the outcome is decided once per apply: see ``NetworkSpec.fallback`` for why
+it never goes back to looking while the access point is up.
+
 ``advertise_mdns`` is the Avahi daemon, which is what makes ``cubesat.local``
-resolve — worth having in ``EXPO``, where the audience types a URL into a phone
-that has never seen this network before. It is named by a constant in
+resolve — worth having on an access point, where a visitor types a URL into a
+phone that has never seen this network before. It is named by a constant in
 ``allowlist.py`` and checked against the allowlist like any other unit: no
 profile can redirect it, but it is still a unit root touches, and the allowlist
 is where the reader looks for those.
@@ -34,6 +42,8 @@ is where the reader looks for those.
 from __future__ import annotations
 
 import logging
+import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -73,6 +83,13 @@ HOTSPOT_TIMEOUT_SEC = 45.0
 STATION_TIMEOUT_SEC = 10.0
 #: Reading one field back out of a stored connection: local, no radio involved.
 QUERY_TIMEOUT_SEC = 10.0
+#: How often the interface is asked whether it has joined a network while a
+#: fallback is pending. Each ask is a local D-Bus round trip, not a scan.
+CONNECT_POLL_SEC = 2.0
+#: NetworkManager's device state for "has an address, is usable", as the number
+#: ``nmcli -g GENERAL.STATE`` prints in front of its label: ``100 (connected)``.
+#: Compared numerically because the label is localised and the number is not.
+NM_DEVICE_CONNECTED = 100
 
 
 @dataclass(frozen=True)
@@ -85,9 +102,19 @@ class NetworkState:
     #: is published as null rather than as a guessed zero.
     clients: int | None = None
     errors: tuple[str, ...] = ()
+    #: True when ``mode`` is ``ap`` because a client profile found no network,
+    #: rather than because a profile asked for an access point. The dashboard
+    #: says so, and an operator wondering why the satellite is not on the home
+    #: network has the answer in one field.
+    fallback: bool = False
 
     def as_dict(self) -> dict[str, Any]:
-        return {"mode": self.mode, "ssid": self.ssid, "clients": self.clients}
+        return {
+            "mode": self.mode,
+            "ssid": self.ssid,
+            "clients": self.clients,
+            "fallback": self.fallback,
+        }
 
 
 class Network:
@@ -100,11 +127,15 @@ class Network:
         *,
         interface: str = WIFI_INTERFACE,
         log: logging.Logger | None = None,
+        clock: Callable[[], float] = time.monotonic,
+        sleep: Callable[[float], None] = time.sleep,
     ) -> None:
         self._executor = executor
         self._allowlist = allowlist
         self._interface = interface
         self.log = log or logger
+        self._clock = clock
+        self._sleep = sleep
         #: The AP connection this process last raised, so that leaving AP mode
         #: takes down the one that is actually up rather than a name from a
         #: constant. None until an AP profile has been applied in this run.
@@ -113,6 +144,8 @@ class Network:
     def apply(self, spec: NetworkSpec) -> NetworkState:
         errors: list[str] = []
         ssid: str | None = None
+        mode = spec.mode
+        fallback = False
         if spec.mode is NetworkMode.OFF:
             mode_ok = self._radio(False, errors)
         elif spec.mode is NetworkMode.AP:
@@ -123,19 +156,57 @@ class Network:
             mode_ok = self._radio(True, errors)
             if mode_ok:
                 self._leave_ap()
+                if spec.fallback and not self._joined_within(spec.fallback_after_sec):
+                    # Not an error: this is the profile doing what it says. The
+                    # access point failing to come up *is* one, and _raise_ap
+                    # reports it like any other.
+                    self.log.warning(
+                        "no saved network joined within %gs; raising access point %r instead",
+                        spec.fallback_after_sec,
+                        spec.fallback,
+                    )
+                    mode, fallback = NetworkMode.AP, True
+                    mode_ok, ssid = self._raise_ap(spec.fallback, errors)
 
         # mDNS is reported as a failure of its own but does not make the *mode*
         # unknown: the radio can be exactly where it was asked to be while
         # avahi is missing from the image.
         self._mdns(spec.advertise_mdns, errors)
 
-        clients = self.client_count() if spec.mode is NetworkMode.AP and mode_ok else None
+        clients = self.client_count() if mode is NetworkMode.AP and mode_ok else None
         return NetworkState(
-            mode=spec.mode.value if mode_ok else UNKNOWN_MODE,
+            mode=mode.value if mode_ok else UNKNOWN_MODE,
             ssid=ssid,
             clients=clients,
             errors=tuple(errors),
+            fallback=fallback,
         )
+
+    def _joined_within(self, seconds: float) -> bool:
+        """Whether the interface reaches "connected" within ``seconds``.
+
+        NetworkManager joins a remembered network on its own once the radio is
+        on and the access point is out of the way; this only watches for it.
+        Asked at least once, so a satellite that was already on the home network
+        answers immediately rather than after one poll interval.
+        """
+        deadline = self._clock() + seconds
+        while True:
+            if self._connected():
+                return True
+            if self._clock() >= deadline:
+                return False
+            self._sleep(CONNECT_POLL_SEC)
+
+    def _connected(self) -> bool:
+        result = self._executor.run(
+            ["nmcli", "-g", "GENERAL.STATE", "device", "show", self._interface],
+            timeout=QUERY_TIMEOUT_SEC,
+        )
+        if not result.ok:
+            return False
+        number = result.stdout.strip().split(" ", 1)[0]
+        return number.isdigit() and int(number) >= NM_DEVICE_CONNECTED
 
     def client_count(self) -> int | None:
         """Associated stations, best effort.

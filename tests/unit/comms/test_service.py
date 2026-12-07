@@ -235,14 +235,10 @@ def test_a_satellite_in_safe_can_still_be_recovered_over_the_radio(comms):
 @pytest.mark.parametrize(
     ("profile", "listening"),
     [
-        (Profile.DEMO, True),
-        (Profile.EXPO, True),
+        (Profile.GROUND, True),
         (Profile.FLIGHT, True),
-        (Profile.HOSTED, True),
-        (Profile.DIAG, True),
         # The only deaf one: MAINTENANCE needs /dev/serial0 free to reflash the
-        # Heltec. DIAG was deaf too until it became a rehearsal of FLIGHT
-        # (2026-09-01) — and the beacon is one of the things being rehearsed.
+        # Heltec.
         (Profile.MAINTENANCE, False),
     ],
 )
@@ -259,13 +255,8 @@ def test_the_active_profile_decides_whether_the_radio_may_run(comms, profile, li
     [
         # Away from its operator: the beacon is the only thing saying it is alive.
         (Profile.FLIGHT, True),
-        (Profile.DIAG, True),
         # On the desk, dashboard open, operator a metre away: quiet by default.
-        (Profile.DEMO, False),
-        (Profile.EXPO, False),
-        # Permitted and quiet for a different reason — STANDBY has no row in the
-        # beacon table, so HOSTED says nothing on its own schedule regardless.
-        (Profile.HOSTED, True),
+        (Profile.GROUND, False),
         (Profile.MAINTENANCE, False),
     ],
 )
@@ -282,7 +273,7 @@ def test_a_quiet_profile_can_be_asked_to_beacon(comms):
     # listened to), over SSH, or from the dashboard console — all three end at
     # this one command.
     service, client = comms()
-    obc(client, profile=Profile.DEMO)
+    obc(client, profile=Profile.GROUND)
     assert service.beacon_enabled is False
 
     command(client, "set_comms_config", params={"beacon_enabled": True})
@@ -290,15 +281,15 @@ def test_a_quiet_profile_can_be_asked_to_beacon(comms):
 
 
 def test_entering_a_profile_resets_the_beacon_to_that_profile_s_default(comms):
-    # The trip ends: FLIGHT beacons, and switching to DEMO on arrival stops it
+    # The trip ends: FLIGHT beacons, and switching to GROUND on arrival stops it
     # without anybody saying so. Written this way round on purpose — a request
-    # carried over from the trip would make "quiet in DEMO" true only until the
+    # carried over from the trip would make "quiet in GROUND" true only until the
     # first time anybody ever turned the beacon on.
     service, client = comms()
     obc(client, profile=Profile.FLIGHT)
     assert service.beacon_enabled is True
 
-    obc(client, profile=Profile.DEMO)
+    obc(client, profile=Profile.GROUND)
     assert service.beacon_enabled is False
     # Still listening, which is how the next trip is started.
     assert service.lora_listening is True
@@ -314,7 +305,7 @@ def test_before_any_profile_is_known_nothing_is_permitted(comms):
 def test_a_profile_this_deployment_does_not_define_permits_nothing(comms, caplog):
     full = profiles_module.load()
     trimmed = ProfileConfig(
-        default=full.default, profiles={Profile.HOSTED: full.profiles[Profile.HOSTED]}
+        default=full.default, profiles={Profile.GROUND: full.profiles[Profile.GROUND]}
     )
     service, client = comms(profiles=trimmed)
     with caplog.at_level(logging.WARNING):
@@ -362,13 +353,13 @@ def test_a_profile_that_forbids_lora_transmits_nothing(comms):
     assert service._mesh._radio.sent == []
 
 
-def test_hosted_listens_in_standby_and_never_beacons(comms):
-    # The reachability floor. Every boot lands in HOSTED — a reboot in the
+def test_ground_listens_in_standby_and_never_beacons(comms):
+    # The reachability floor. Every boot lands in GROUND — a reboot in the
     # field included, where there is no home network and no SSH — so the radio
     # must be a way in. It listens and relays; STANDBY has no row in the beacon
     # table, so it transmits nothing on its own.
     service, client = comms()
-    obc(client, state=MissionState.STANDBY, profile=Profile.HOSTED)
+    obc(client, state=MissionState.STANDBY, profile=Profile.GROUND)
     service._mesh._radio.inject("profile flight")
 
     service.tick()
@@ -791,12 +782,12 @@ def test_a_command_off_the_radio_reaches_the_bus_as_the_canonical_json(comms):
     # client publishes.
     service, client = comms()
     obc(client)
-    service._mesh._radio.inject("profile hosted")
+    service._mesh._radio.inject("profile ground")
 
     service.tick()
 
     published = [p for p in client.published if p.topic == TOPICS["command"]]
-    assert relayed(client) == [{"command": "set_profile", "params": {"profile": "HOSTED"}}]
+    assert relayed(client) == [{"command": "set_profile", "params": {"profile": "GROUND"}}]
     assert published[0].retain is False
 
 
@@ -812,7 +803,7 @@ def test_json_typed_into_a_phone_is_not_a_command_over_the_radio(comms, caplog):
     clock = Clock()
     service, client = comms(clock=clock)
     obc(client)
-    service._mesh._radio.inject('{"command":"set_profile","params":{"profile":"HOSTED"}}')
+    service._mesh._radio.inject('{"command":"set_profile","params":{"profile":"GROUND"}}')
     with caplog.at_level(logging.WARNING):
         service.tick()
 
@@ -898,12 +889,50 @@ def test_an_accepted_uplink_is_answered_ten_seconds_later(comms):
     assert " re=recover" in replies[0]
 
 
+def test_a_reboot_is_relayed_and_answered_in_the_same_breath(comms):
+    # Its outcome is the satellite going away: a reply ten seconds later would
+    # race OBC's own delay and lose, leaving the sender with silence.
+    clock = Clock()
+    service, client = comms(clock=clock)
+    obc(client, state=MissionState.NOMINAL, profile=Profile.GROUND)
+    service._mesh._radio.inject("!reboot")
+    service.tick()
+
+    assert relayed(client) == [{"command": "reboot"}]
+    replies = sent_replies(service)
+    assert len(replies) == 1
+    assert " re=reboot" in replies[0]
+
+
+def test_a_radio_that_was_absent_is_reopened_while_listening(comms):
+    service, client = comms()
+    service._mesh.present = False
+    service._mesh._next_reopen = 0.0
+    obc(client, state=MissionState.STANDBY, profile=Profile.GROUND)
+    service._mesh._radio.inject("!ping")
+
+    service.tick()
+
+    assert service._mesh.present is True
+    assert " re=ping" in sent_replies(service)[0]
+
+
+def test_a_profile_that_is_not_listening_does_not_reopen_the_radio(comms):
+    # MAINTENANCE stops COMMS for the reflash; one that ran anyway must not
+    # grab /dev/serial0 back from the flasher every few seconds.
+    service, client = comms()
+    service._mesh.present = False
+    obc(client, state=MissionState.STANDBY, profile=Profile.MAINTENANCE)
+    service.tick()
+    assert service._mesh.present is False
+
+
 def test_a_compact_line_is_relayed_as_canonical_json(comms):
     service, client = comms()
     obc(client)
-    service._mesh._radio.inject("!profile demo")
+    service._mesh._radio.inject("!profile ground")
     service.tick()
-    assert relayed(client) == [{"command": "set_profile", "params": {"profile": "DEMO"}}]
+    assert relayed(client) == [{"command": "set_profile", "params": {"profile": "GROUND"}}]
 
 
 def test_the_bare_spelling_works_over_the_radio_too(comms):
@@ -911,14 +940,14 @@ def test_the_bare_spelling_works_over_the_radio_too(comms):
     # whichever way the satellite is reached.
     service, client = comms()
     obc(client)
-    service._mesh._radio.inject("profile demo")
+    service._mesh._radio.inject("profile ground")
     service.tick()
-    assert relayed(client) == [{"command": "set_profile", "params": {"profile": "DEMO"}}]
+    assert relayed(client) == [{"command": "set_profile", "params": {"profile": "GROUND"}}]
 
 
 def test_a_bare_query_is_answered_like_a_banged_one(comms):
     service, client = comms()
-    obc(client, state=MissionState.STANDBY, profile=Profile.HOSTED)
+    obc(client, state=MissionState.STANDBY, profile=Profile.GROUND)
     service._mesh._radio.inject("ping")
     service.tick()
 
@@ -951,7 +980,7 @@ def test_ping_is_answered_immediately_and_never_relayed(comms):
     # nothing to relay and nothing to wait for.
     clock = Clock()
     service, client = comms(clock=clock)
-    obc(client, state=MissionState.STANDBY, profile=Profile.HOSTED)
+    obc(client, state=MissionState.STANDBY, profile=Profile.GROUND)
     service._mesh._radio.inject("!ping")
     service.tick()
 
@@ -960,7 +989,7 @@ def test_ping_is_answered_immediately_and_never_relayed(comms):
     assert len(replies) == 1
     assert " re=ping" in replies[0]
     # STANDBY has no row in the beacon table, and that is the point: the ack
-    # needs only the profile's permission, or a satellite listening in HOSTED
+    # needs only the profile's permission, or a satellite listening in GROUND
     # could hear a ping and not be allowed to answer it.
 
 
@@ -1200,7 +1229,7 @@ def test_a_satellite_told_to_be_quiet_still_answers_the_question_it_was_asked(co
 
     `beacon off` rations the schedule; it must not swallow the reply to a
     command somebody just sent. Met three times inside five minutes on
-    2026-09-02 in `DEMO`, where quiet is the profile's own default — the
+    2026-09-02 in what was then `DEMO`, where quiet is the profile's own default — the
     commands worked and the phone saw a satellite that was not listening.
     """
     clock = Clock()
@@ -1243,13 +1272,13 @@ def test_beacon_off_confirms_itself(comms):
 
 
 def test_a_reply_goes_out_in_a_state_with_no_beacon_row(comms):
-    # HOSTED sits in STANDBY, which the beacon table does not name, so the
+    # GROUND passes through STANDBY, which the beacon table does not name, so the
     # satellite never transmits on its own schedule there. It is still every
     # boot's landing profile and a field reboot's only way back in, so a command
     # sent to it has to be answered.
     clock = Clock()
     service, client = comms(clock=clock)
-    obc(client, state=MissionState.STANDBY, profile=Profile.HOSTED)
+    obc(client, state=MissionState.STANDBY, profile=Profile.GROUND)
     assert config.BEACON_INTERVALS.get(MissionState.STANDBY.value) is None
 
     service._mesh._radio.inject(RECOVER)
@@ -1674,7 +1703,7 @@ def test_the_status_carries_the_old_key_beside_the_new_one(comms):
     # Deprecated, published for the deployed dashboard, and never allowed to
     # disagree with the key that replaced it.
     service, client = comms()
-    obc(client, profile=Profile.DEMO)
+    obc(client, profile=Profile.GROUND)
     reported = status(client)
     assert reported["beacon_enabled"] is False
     assert reported["lora_enabled"] == reported["beacon_enabled"]
@@ -1750,7 +1779,7 @@ def test_every_received_message_is_a_radio_event_even_gibberish(comms):
 
 def test_the_log_line_carries_the_hop_count(comms, caplog):
     # The walk of 2026-09-05 had to be proved from a public gateway's records,
-    # because ``HOSTED`` writes no ``radio_log`` and this line held only the
+    # because the desk profile writes no ``radio_log`` and this line held only the
     # sender and the SNR. A relayed uplink must now say so where it lands.
     service, client = comms()
     obc(client)
@@ -1884,8 +1913,8 @@ def test_a_command_on_another_channel_reaches_the_bus_not_at_all(comms):
 
 def test_a_refused_message_never_reaches_the_radio_log(comms):
     # The order is the point. `comms_radio` is rendered by the dashboard's live
-    # Radio Link Log, which `EXPO` puts in front of a room, and DHS writes those
-    # rows into `radio_log` on the card in `FLIGHT` and `DIAG`, from where they
+    # Radio Link Log, which `GROUND` puts in front of a room, and DHS writes those
+    # rows into `radio_log` on the card in `FLIGHT`, from where they
     # travel inside a mission export. A stranger's chat must not be displayed to
     # an audience or archived in our own flight record — so it is dropped ahead
     # of the publish, and the text appears in nothing this service says.

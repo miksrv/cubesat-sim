@@ -23,20 +23,62 @@ mesh channel at all.
 from __future__ import annotations
 
 import logging
+import time
+from collections.abc import Callable
 from typing import Any
 
 from cubesat.hal.interfaces import Radio, RadioMessage
+
+#: How long to wait before each further attempt to reopen a radio that is not
+#: answering, in order; the last value repeats. Short at first, because the
+#: common cause is a Heltec still booting when COMMS started; long later, so a
+#: board that is genuinely gone costs a log line every few minutes, not a flood.
+REOPEN_BACKOFF_SEC = (10.0, 30.0, 60.0, 300.0)
 
 
 class MeshChannel:
     """The radio, with every way it can fail turned into a return value."""
 
-    def __init__(self, radio: Radio, log: logging.Logger) -> None:
+    def __init__(
+        self,
+        radio: Radio,
+        log: logging.Logger,
+        *,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
         self._radio = radio
         self._log = log
+        self._clock = clock
         #: Whether the node last answered. Reported in ``comms_status``, which is
         #: OBC's evidence during DEPLOY that the radio is really there.
         self.present = False
+        self._failed_reopens = 0
+        self._next_reopen = 0.0
+
+    def revive(self) -> None:
+        """Reopen the radio if it is not answering and the backoff allows.
+
+        Added 2026-12-04, from review. The interface used to be opened by the
+        probe at start and by a send, and never otherwise: a Heltec that was
+        still booting during COMMS' first seconds left a satellite that never
+        received an uplink in any profile without a scheduled beacon — ``GROUND``
+        among them — and a send failure left a dead handle in place until COMMS
+        restarted, which nothing but the dead radio could have asked for. Closed
+        first, so a stale interface is dropped rather than reused.
+        """
+        if self.present:
+            self._failed_reopens = 0
+            return
+        now = self._clock()
+        if now < self._next_reopen:
+            return
+        self.close()
+        if self.open():
+            self._failed_reopens = 0
+            return
+        delay = REOPEN_BACKOFF_SEC[min(self._failed_reopens, len(REOPEN_BACKOFF_SEC) - 1)]
+        self._failed_reopens += 1
+        self._next_reopen = now + delay
 
     def open(self) -> bool:
         """Probe the node and remember the answer."""
@@ -76,6 +118,7 @@ class MeshChannel:
             return list(self._radio.poll())
         except Exception:
             self._log.exception("reading the radio inbox failed")
+            self.present = False
             return []
 
     def close(self) -> None:

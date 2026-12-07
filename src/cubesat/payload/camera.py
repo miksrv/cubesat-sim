@@ -31,7 +31,7 @@ mission's root would be filed under a trip it was not part of.
 **With no mission open, a photo is never written to the card.** It goes to
 ``PHOTO_SCRATCH_DIR`` — a directory on ``/run``, which is a tmpfs, so the file
 exists in RAM only — is published as pixels, and is deleted. That is the whole
-of what ``DEMO`` and ``EXPO`` need: a photograph is taken because somebody asked
+of what ``GROUND`` needs: a photograph is taken because somebody asked
 for it, they see it, and there is no history worth keeping of a satellite that
 was standing on a desk. It replaces ``photos/unfiled/``, which retention was
 never allowed to touch and which therefore only ever grew — the one directory on
@@ -358,7 +358,7 @@ class CameraController:
 
         With no mission, it is the scratch directory on the tmpfs, and the
         photograph is never written to the card at all. See the module docstring:
-        that is the ``DEMO``/``EXPO`` case, where the pixels go to whoever asked
+        that is the ``GROUND`` case, where the pixels go to whoever asked
         and no history is kept.
         """
         if mission_id is None:

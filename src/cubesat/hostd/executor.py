@@ -1,4 +1,4 @@
-"""The hands themselves: units, the CPU governor, poweroff — and the seam.
+"""The hands themselves: units, the CPU governor, poweroff, reboot — and the seam.
 
 Every privileged thing HOSTD does happens here, behind a ``typing.Protocol``
 with two implementations: one that really spawns ``systemctl`` and writes
@@ -175,6 +175,11 @@ class RecordingExecutor:
             return Result(command, 0 if state == ACTIVE else 3, f"{state}\n")
         if verb in ("start", "stop"):
             self.states[command[2]] = ACTIVE if verb == "start" else INACTIVE
+        if command[:3] == ("nmcli", "-g", "GENERAL.STATE"):
+            # A laptop is "on a network" as far as a client profile can tell.
+            # Answering anything else would make every mock apply of GROUND sit
+            # out the whole fallback wait and then raise a pretend access point.
+            return Result(command, 0, "100 (connected)\n")
         return Result(command, 0)
 
 
@@ -271,3 +276,14 @@ class HostActions:
         result = self._executor.run(["systemctl", "poweroff"])
         if not result.ok:
             raise ExecutorError(f"systemctl poweroff: {result.message}")
+
+    def reboot(self, reason: str) -> None:
+        """Restart the host. Requested by OBC on a ground ``reboot``, and nowhere else.
+
+        Same shape as ``poweroff`` and for the same reason: one way to do it, no
+        arguments, and ``reason`` only ever reaches the log.
+        """
+        self.log.warning("rebooting: %s", reason)
+        result = self._executor.run(["systemctl", "reboot"])
+        if not result.ok:
+            raise ExecutorError(f"systemctl reboot: {result.message}")

@@ -13,13 +13,23 @@ from enum import Enum
 
 
 class Profile(str, Enum):
-    """Platform profile — what the Raspberry Pi is allowed to be. Chosen by a human."""
+    """Platform profile — what the Raspberry Pi is allowed to be. Chosen by a human.
 
-    HOSTED = "HOSTED"
-    DEMO = "DEMO"
-    EXPO = "EXPO"
+    Three since 2026-12-04, when the Pi stopped hosting anything but the
+    satellite. ``HOSTED``, ``DEMO`` and ``EXPO`` described *places* — a desk
+    sharing the Pi with unrelated services, a desk with an audience, a hall with
+    no network — and differed in what the unrelated services were doing and in
+    which way the Wi-Fi went. With the unrelated services gone, what is left is
+    one distinction: somebody is looking at the satellite (``GROUND``: dashboard,
+    Wi-Fi joined or raised, nothing written to the card) or nobody is
+    (``FLIGHT``: Wi-Fi off, the radio and the recorder doing the work).
+    ``DIAG`` rehearsed ``FLIGHT`` into a second database and went with them: a
+    short ``FLIGHT`` on the desk exercises the real recording path rather than a
+    copy of it, and the archive's delete is what tidies it away afterwards.
+    """
+
+    GROUND = "GROUND"
     FLIGHT = "FLIGHT"
-    DIAG = "DIAG"
     MAINTENANCE = "MAINTENANCE"
 
 
@@ -63,7 +73,6 @@ class NetworkMode(str, Enum):
 class Persistence(str, Enum):
     NONE = "none"
     MISSION_DB = "mission_db"
-    DIAG_DB = "diag_db"
 
 
 class EndReason(str, Enum):
@@ -76,11 +85,6 @@ class EndReason(str, Enum):
     BATTERY_CRITICAL = "battery_critical"
     INTERRUPTED = "interrupted"
 
-
-#: Profiles that run the mission services. Everything else is platform-only.
-ACTIVE_PROFILES = frozenset(
-    {Profile.DEMO, Profile.EXPO, Profile.FLIGHT, Profile.DIAG}
-)
 
 #: States in which the payload camera may be used.
 CAMERA_ALLOWED_STATES = frozenset({MissionState.NOMINAL})

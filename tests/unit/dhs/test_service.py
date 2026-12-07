@@ -42,7 +42,6 @@ def dhs(service_factory, monkeypatch, tmp_path):
     be the one test failure that shows up somewhere else.
     """
     monkeypatch.setattr(config, "DB_PATH", tmp_path / "comms.db")
-    monkeypatch.setattr(config, "DIAG_DB_PATH", tmp_path / "diag.db")
     monkeypatch.setattr(config, "PHOTOS_DIR", tmp_path / "photos")
     service, client = service_factory(DhsService)
     return service, client
@@ -170,24 +169,10 @@ def test_the_mission_id_is_published_the_moment_the_mission_opens(dhs):
 def test_a_profile_with_no_persistence_records_nothing(dhs, tmp_path):
     service, client = dhs
     service.on_start()
-    obc(client, profile=Profile.HOSTED, persistence=Persistence.NONE)
+    obc(client, profile=Profile.GROUND, persistence=Persistence.NONE)
 
     service.tick()
     assert status(client)["recording"] is False
-    assert not (tmp_path / "comms.db").exists()
-
-
-def test_a_diag_profile_records_into_its_own_database(dhs, tmp_path):
-    # Bench runs are missions too, with the same schema, so one dashboard
-    # renders a bench run and a trip with no special case — but not in the same
-    # file as a real trip.
-    service, client = dhs
-    service.on_start()
-    obc(client, profile=Profile.DIAG, persistence=Persistence.DIAG_DB)
-    service.tick()
-
-    assert status(client)["database"] == str(tmp_path / "diag.db")
-    assert rows_in(tmp_path / "diag.db") == 1
     assert not (tmp_path / "comms.db").exists()
 
 
@@ -199,7 +184,7 @@ def test_a_persistence_value_this_build_does_not_know_records_nothing(dhs, caplo
     with caplog.at_level(logging.WARNING):
         client.deliver(
             TOPICS["obc_status"],
-            {"status": "NOMINAL", "profile": "DEMO", "persistence": "somewhere_new"},
+            {"status": "NOMINAL", "profile": "GROUND", "persistence": "somewhere_new"},
         )
 
     assert service._mission is None
@@ -427,7 +412,7 @@ def test_the_host_reporting_a_different_profile_closes_the_mission(dhs, tmp_path
     obc(client)
 
     with caplog.at_level(logging.WARNING):
-        client.deliver(TOPICS["host_status"], {"profile": "EXPO", "profile_requested": "EXPO"})
+        client.deliver(TOPICS["host_status"], {"profile": "GROUND", "profile_requested": "GROUND"})
 
     assert status(client)["recording"] is False
     assert missions_in(tmp_path / "comms.db")[0]["end_reason"] == "profile_change"
@@ -445,7 +430,7 @@ def test_the_host_confirming_the_profile_the_mission_is_recorded_under_changes_n
 def test_host_status_with_no_mission_open_is_ignored(dhs):
     service, client = dhs
     service.on_start()
-    client.deliver(TOPICS["host_status"], {"profile": "EXPO"})
+    client.deliver(TOPICS["host_status"], {"profile": "GROUND"})
     assert status(client)["recording"] is False
 
 
@@ -472,8 +457,8 @@ def test_a_mission_left_open_by_a_power_loss_is_closed_at_startup(dhs, tmp_path,
     assert recovered["end_reason"] == "interrupted"
     assert recovered["ended_at"] == "2026-08-24T07:31:00Z"
     # Named with its file: recovery runs when a database is opened rather than
-    # once at startup, so an interrupted DIAG session waits in diag.db until the
-    # next DIAG run. This line is where that delay is visible in the log rather
+    # once at startup, so an interrupted trip waits until the next FLIGHT.
+    # This line is where that delay is visible in the log rather
     # than being a fact only the design knows.
     assert f"recovered 1 interrupted mission(s) in {tmp_path / 'comms.db'}: 1" in caplog.text
     # And the new session is a mission of its own, not a resumption: there is a
@@ -615,21 +600,6 @@ def test_a_retention_pass_runs_as_soon_as_a_database_is_opened(dhs, monkeypatch)
     assert passes[0]["days"] == config.DHS_RETENTION_DAYS
     assert passes[0]["photos_root"] == config.PHOTOS_DIR
     assert passes[0]["purge_photos"] == config.DHS_PURGE_PHOTOS
-
-
-def test_the_horizon_purges_the_photo_root_of_the_database_it_is_running_against(
-    dhs, monkeypatch
-):
-    # W3: both databases number their missions from 1, so diag.db's horizon
-    # naming photos/ would have aged out a trip's photographs on the strength
-    # of a bench run's id.
-    service, client = dhs
-    passes = []
-    monkeypatch.setattr(retention, "purge", lambda *a, **k: passes.append(k))
-    obc(client, profile=Profile.DIAG, persistence=Persistence.DIAG_DB)
-
-    assert passes[0]["photos_root"] == config.photos_root_for(config.DIAG_DB_PATH)
-    assert passes[0]["photos_root"] != config.PHOTOS_DIR
 
 
 def test_retention_runs_on_a_horizon_of_hours_and_not_on_every_tick(dhs, monkeypatch):
@@ -801,22 +771,22 @@ def test_a_silent_imu_records_no_attitude_at_all(dhs):
     assert rows_in(config.DB_PATH) == 1
 
 
-def test_the_floor_is_a_ceiling_on_every_profile_including_diag(dhs, monkeypatch):
-    # DIAG runs ADCS at 10 Hz (cadence_scale 0.2 against a 0.5 s interval). The
-    # floor is one number across every profile and state, so a bench session
-    # cannot quietly become ten rows a second on the card.
+def test_the_floor_is_a_ceiling_whatever_rate_adcs_publishes_at(dhs, monkeypatch):
+    # A cadence_scale of 0.2 against a 0.5 s interval would run ADCS at 10 Hz.
+    # The floor is one number across every profile and state, so a faster
+    # cadence cannot quietly become ten rows a second on the card.
     monkeypatch.setattr(config, "DHS_ATTITUDE_MIN_INTERVAL_SEC", 1.0)
     service, client = dhs
     monkeypatch.setattr(
         service, "_attitude",
         type(service._attitude)(config.DHS_ATTITUDE_MIN_INTERVAL_SEC, 100, LOG),
     )
-    obc(client, profile=Profile.DIAG, persistence=Persistence.DIAG_DB)
+    obc(client)
     for step in range(20):
         client.deliver(TOPICS["adcs_status"], orientation(2000.0 + step * 0.1))
     service.tick()
 
-    assert [row["t"] for row in attitude_in(config.DIAG_DB_PATH)] == [2000.0, 2001.0]
+    assert [row["t"] for row in attitude_in(config.DB_PATH)] == [2000.0, 2001.0]
 
 
 # ── the radio log ─────────────────────────────────────────────────────────────
@@ -880,7 +850,7 @@ def test_radio_events_arrive_between_ticks_and_land_in_one_batch(dhs):
 
 
 def test_radio_traffic_outside_a_mission_belongs_to_nothing_and_is_dropped(dhs):
-    # The table answers "what did the radio do on this trip"; a HOSTED desk
+    # The table answers "what did the radio do on this trip"; a GROUND desk
     # listening has no trip for a row to belong to.
     service, client = dhs
     client.deliver(TOPICS["comms_radio"], rx_event(1000.0))
@@ -929,12 +899,24 @@ def test_an_event_with_no_direction_is_noise_and_is_not_buffered(dhs):
 # ── deleting a mission ──────────────────────────────────────────────────────
 
 
-def delete(client, mission_id=1, request_id="req_del"):
-    """The one command DHS answers for, exactly as a browser publishes it."""
+def delete(client, mission_id=1, request_id="req_del", network="client"):
+    """The one command DHS answers for, exactly as a browser publishes it.
+
+    On the home network by default: the fence on deleting reads the network
+    mode HOSTD reports, and no host_status at all refuses. ``network=None``
+    sends no host_status.
+    """
+    if network is not None:
+        host(client, network)
     payload = {"command": "delete_mission", "request_id": request_id}
     if mission_id is not None:
         payload["params"] = {"mission_id": mission_id}
     client.deliver(TOPICS["command"], payload)
+
+
+def host(client, mode):
+    """A host_status that says nothing but the network mode."""
+    client.deliver(TOPICS["host_status"], {"network": {"mode": mode}})
 
 
 def recorded_mission(dhs, label="walk to work"):
@@ -986,20 +968,56 @@ def test_the_status_says_what_the_delete_took_and_which_request_asked(dhs):
     assert (result["rows"], result["photos"], result["bytes_reclaimed"]) == (1, 1, 100)
 
 
-def test_a_delete_is_refused_in_expo(dhs):
-    # The open access point. D4 left commands unauthenticated on the argument
-    # that a visitor can do no lasting harm; erasing a recorded flight is not
-    # in that class, and the broker's ACL cannot see which profile is applied.
+def test_a_delete_is_refused_while_the_access_point_is_up(dhs):
+    # The satellite's own open network. D4 left commands unauthenticated on the
+    # argument that a visitor can do no lasting harm; erasing a recorded flight
+    # is not in that class, and the broker's ACL cannot see which network is up.
     service, client = dhs
     mission_id = recorded_mission(dhs)
-    obc(client, state=MissionState.NOMINAL, profile=Profile.EXPO, persistence=Persistence.NONE)
 
-    delete(client, mission_id)
+    delete(client, mission_id, network="ap")
 
     assert [row["id"] for row in missions_in(config.DB_PATH)] == [mission_id]
     result = last_delete(client)
     assert result["ok"] is False
-    assert "EXPO" in result["error"]
+    assert "access point" in result["error"]
+
+
+@pytest.mark.parametrize("network", [None, "unknown"])
+def test_a_delete_is_refused_when_the_network_is_not_known(dhs, network):
+    # nmcli failed half-way, or HOSTD has not reported yet: the AP may be up,
+    # and a fence on erasing data fails closed.
+    service, client = dhs
+    mission_id = recorded_mission(dhs)
+
+    delete(client, mission_id, network=network)
+
+    assert [row["id"] for row in missions_in(config.DB_PATH)] == [mission_id]
+    result = last_delete(client)
+    assert result["ok"] is False
+    assert "known network" in result["error"]
+
+
+@pytest.mark.parametrize("network", ["client", "off"])
+def test_a_delete_is_permitted_on_the_home_network_and_with_the_radio_off(dhs, network):
+    service, client = dhs
+    mission_id = recorded_mission(dhs)
+
+    delete(client, mission_id, network=network)
+
+    assert last_delete(client)["ok"] is True
+    assert missions_in(config.DB_PATH) == []
+
+
+def test_a_host_status_without_a_network_object_forgets_the_mode(dhs):
+    service, client = dhs
+    mission_id = recorded_mission(dhs)
+    host(client, "client")
+    client.deliver(TOPICS["host_status"], {"profile": "FLIGHT", "network": "garbled"})
+
+    delete(client, mission_id, network=None)
+
+    assert last_delete(client)["ok"] is False
 
 
 def test_the_mission_being_recorded_cannot_be_deleted_under_the_recorder(dhs):
@@ -1038,7 +1056,7 @@ def test_a_delete_without_a_mission_id_is_refused(dhs):
 
 
 def test_a_delete_with_no_database_at_all_does_not_create_one(dhs):
-    # HOSTED on a satellite that has never recorded. Opening the file to say
+    # GROUND on a satellite that has never recorded. Opening the file to say
     # "no such mission" would create the empty database the answer is about.
     service, client = dhs
 
@@ -1049,13 +1067,13 @@ def test_a_delete_with_no_database_at_all_does_not_create_one(dhs):
 
 
 def test_a_delete_outside_a_recording_profile_opens_the_database_and_lets_it_go(dhs):
-    # DEMO records nothing, so DHS holds no database — but an operator tidying
+    # GROUND records nothing, so DHS holds no database — but an operator tidying
     # the archive from the dashboard is exactly the case this exists for.
     service, client = dhs
     mission_id = recorded_mission(dhs)
     service.on_stop()
     service, client = dhs
-    obc(client, state=MissionState.NOMINAL, profile=Profile.DEMO, persistence=Persistence.NONE)
+    obc(client, state=MissionState.NOMINAL, profile=Profile.GROUND, persistence=Persistence.NONE)
     assert service._db_path is None
 
     delete(client, mission_id)
@@ -1066,43 +1084,6 @@ def test_a_delete_outside_a_recording_profile_opens_the_database_and_lets_it_go(
     # holding in a profile that records nothing.
     assert service._db_path is None
     assert status(client)["recording"] is False
-
-
-def test_a_delete_acts_on_the_database_the_recorder_is_writing(dhs):
-    # The same rule DASHBOARD follows for which archive it serves, so the
-    # listing an operator is looking at and the file this deletes from cannot
-    # be two different files.
-    service, client = dhs
-    obc(client, profile=Profile.DIAG, persistence=Persistence.DIAG_DB)
-    mission_id = status(client)["mission"]["id"]
-    service.tick()
-    obc(client, state=MissionState.STANDBY, profile=Profile.DIAG,
-        persistence=Persistence.DIAG_DB)
-
-    delete(client, mission_id)
-
-    assert missions_in(config.DIAG_DB_PATH) == []
-    assert last_delete(client)["ok"] is True
-
-
-def test_deleting_a_diag_run_cannot_reach_a_trips_photographs(dhs):
-    # W3, the case this closed: both databases number their missions from 1, so
-    # a bench run and a trip can both be mission 1, and the archive dialog is
-    # one click. The DIAG run's own frames go, the trip's stay.
-    service, client = dhs
-    obc(client, profile=Profile.DIAG, persistence=Persistence.DIAG_DB)
-    mission_id = status(client)["mission"]["id"]
-    service.tick()
-    obc(client, state=MissionState.STANDBY, profile=Profile.DIAG,
-        persistence=Persistence.DIAG_DB)
-    diag_photos = photos_of(mission_id, config.photos_root_for(config.DIAG_DB_PATH))
-    trip_photos = photos_of(mission_id)
-
-    delete(client, mission_id)
-
-    assert not diag_photos.exists()
-    assert trip_photos.exists()
-    assert last_delete(client)["photos"] == 1
 
 
 def test_a_command_that_is_not_ours_leaves_no_trace(dhs):
@@ -1129,7 +1110,7 @@ def test_a_database_that_will_not_open_for_a_delete_is_answered_not_survived_in_
     mission_id = recorded_mission(dhs)
     service.on_stop()
     service, client = dhs
-    obc(client, state=MissionState.NOMINAL, profile=Profile.DEMO, persistence=Persistence.NONE)
+    obc(client, state=MissionState.NOMINAL, profile=Profile.GROUND, persistence=Persistence.NONE)
 
     def refuse(path, log):
         raise sqlite3.OperationalError("disk I/O error")
@@ -1163,7 +1144,7 @@ def test_a_transient_connection_that_will_not_close_still_answers_the_delete(dhs
     mission_id = recorded_mission(dhs)
     service.on_stop()
     service, client = dhs
-    obc(client, state=MissionState.NOMINAL, profile=Profile.DEMO, persistence=Persistence.NONE)
+    obc(client, state=MissionState.NOMINAL, profile=Profile.GROUND, persistence=Persistence.NONE)
 
     real_connect = schema.connect
 
@@ -1184,3 +1165,13 @@ def test_a_transient_connection_that_will_not_close_still_answers_the_delete(dhs
 
     assert last_delete(client)["ok"] is True
     assert missions_in(config.DB_PATH) == []
+
+
+def test_report_in_republishes_the_status_at_once(dhs):
+    # DHS survives a switch between two profiles that both run it; DEPLOY's
+    # window is shorter than its own tick, so the evidence has to go now.
+    service, client = dhs
+    service.on_start()
+    before = len(client.payloads(TOPICS["dhs_status"]))
+    service.report_in()
+    assert len(client.payloads(TOPICS["dhs_status"])) == before + 1

@@ -7,7 +7,7 @@ clear message instead of half-applying at 2 a.m. in a backpack.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -44,12 +44,31 @@ class NetworkSpec:
     #: is the one thing the access point exists to avoid needing.
     connection: str | None = None
     advertise_mdns: bool = False
+    #: In ``mode: client``, the access point to raise when no saved network
+    #: has connected within ``fallback_after_sec`` (2026-12-04).
+    #:
+    #: The case is the satellite carried somewhere new: switched on at a
+    #: school, a park, a friend's house, where none of the networks
+    #: NetworkManager remembers is in range. Without a fallback it would sit
+    #: there with a dashboard nobody can reach; with one it becomes its own
+    #: network, and the address on the sticker works. It is the same named
+    #: connection ``mode: ap`` raises, so the SSID and the key are still the
+    #: ones ``scripts/install.sh`` stored root-only.
+    #:
+    #: **Decided once per apply, never revisited.** HOSTD does not drop the
+    #: access point to look for the home network again: one Wi-Fi radio cannot
+    #: scan while it is an AP without knocking the phones off it, and a home
+    #: router that reboots must not be able to turn a satellite on the LAN into
+    #: an access point somebody then has to go and find. Applying the profile
+    #: again — or rebooting — is the retry.
+    fallback: str | None = None
+    fallback_after_sec: float = 60.0
 
 
 @dataclass(frozen=True)
 class PowerSpec:
     governor: str = "ondemand"
-    #: Multiplies every poll interval. Below 1 polls faster (DIAG uses 0.2).
+    #: Multiplies every poll interval. Below 1 polls faster.
     cadence_scale: float = 1.0
 
 
@@ -73,7 +92,7 @@ class DownlinkSpec:
       nothing until somebody asks it to — over the radio, over SSH, or from the
       dashboard, all of which end at the same ``set_comms_config``.
 
-    Added 2026-09-01 for the desk case: in ``DEMO`` and ``EXPO`` the satellite is
+    Added 2026-09-01 for the desk case: in ``GROUND`` the satellite is
     a metre from its operator and beaconing at them over a shared mesh channel is
     noise, while still hearing an uplinked ``set_profile`` is exactly what makes
     the radio worth having there.
@@ -84,20 +103,10 @@ class DownlinkSpec:
 
 
 @dataclass(frozen=True)
-class ExternalUnit:
-    unit: str
-    requires_internet: bool = False
-
-
-@dataclass(frozen=True)
 class ProfileSpec:
     name: Profile
     mission: MissionMode
     network: NetworkSpec
-    #: The foreign units this profile wants running, already resolved from
-    #: the ``start``/``stop`` shorthands. Everything else HOSTD may touch is
-    #: stopped, so this list is read as the whole intent, never as a delta.
-    external_units: tuple[str, ...]
     services: tuple[str, ...]
     dashboard: bool
     persistence: Persistence
@@ -123,7 +132,6 @@ class ProfileSpec:
 class ProfileConfig:
     default: Profile
     profiles: dict[Profile, ProfileSpec]
-    external_units: tuple[ExternalUnit, ...] = field(default=())
 
     def get(self, name: Profile | str) -> ProfileSpec:
         try:
@@ -134,49 +142,14 @@ class ProfileConfig:
             raise ProfileError(f"profile {key.value} is not defined in profiles.yaml")
         return self.profiles[key]
 
-    @property
-    def unit_allowlist(self) -> frozenset[str]:
-        """Every external unit HOSTD is permitted to touch."""
-        return frozenset(u.unit for u in self.external_units)
+
+def _seconds(name: str, value: Any) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ProfileError(f"profile {name}: fallback_after_sec must be a number")
+    return float(value)
 
 
-def _external_units(name: str, raw: Any, known: tuple[str, ...]) -> tuple[str, ...]:
-    """Resolve a profile's ``external_units`` to the units it wants running.
-
-    Three spellings, one meaning: ``start`` is every unit in the registry,
-    ``stop`` is none of them, and a list is exactly the ones named. The
-    shorthands are resolved *here* rather than in HOSTD, so what reaches the
-    privileged process is already a plain set of unit names — there is no verb
-    left for it to interpret, and no second place where "all of them" could
-    drift into meaning something else.
-
-    A name absent from the registry is refused rather than ignored. The registry
-    is the allowlist: HOSTD would decline to start such a unit anyway, and a
-    typo that fails at load beats one that silently never starts a service.
-    """
-    if isinstance(raw, str):
-        if raw == "start":
-            return known
-        if raw == "stop":
-            return ()
-        raise ProfileError(
-            f"profile {name}: external_units must be 'start', 'stop', or a list of units"
-        )
-    if not isinstance(raw, list):
-        raise ProfileError(
-            f"profile {name}: external_units must be 'start', 'stop', or a list of units"
-        )
-    wanted = tuple(dict.fromkeys(str(unit) for unit in raw))
-    unknown = sorted(set(wanted) - set(known))
-    if unknown:
-        raise ProfileError(
-            f"profile {name}: external_units names {unknown}, "
-            "which is not declared in the external_units registry"
-        )
-    return wanted
-
-
-def _spec(name: str, raw: dict[str, Any], known_units: tuple[str, ...]) -> ProfileSpec:
+def _spec(name: str, raw: dict[str, Any]) -> ProfileSpec:
     try:
         profile = Profile(name)
     except ValueError as exc:
@@ -188,19 +161,32 @@ def _spec(name: str, raw: dict[str, Any], known_units: tuple[str, ...]) -> Profi
         return raw[key]
 
     net_raw = need("network")
+    # Parsed outside the try below: ProfileError is a ValueError, and inside it
+    # this message would be relabelled as a bad network mode.
+    fallback_after_sec = _seconds(name, net_raw.get("fallback_after_sec", 60.0))
     try:
         network = NetworkSpec(
             mode=NetworkMode(net_raw.get("mode", "off")),
             connection=net_raw.get("connection"),
             advertise_mdns=bool(net_raw.get("advertise_mdns", False)),
+            fallback=net_raw.get("fallback"),
+            fallback_after_sec=fallback_after_sec,
         )
     except ValueError as exc:
         raise ProfileError(f"profile {name}: bad network mode {net_raw.get('mode')!r}") from exc
 
     if network.mode is NetworkMode.AP and not network.connection:
         raise ProfileError(f"profile {name}: network mode 'ap' requires a connection")
-
-    external = _external_units(name, need("external_units"), known_units)
+    if network.fallback is not None:
+        # Only a client can fail to find a network; an AP or a silent radio has
+        # nothing to fall back from, and a key that does nothing is a key
+        # somebody later believes in.
+        if network.mode is not NetworkMode.CLIENT:
+            raise ProfileError(f"profile {name}: network fallback applies only to mode 'client'")
+        if not isinstance(network.fallback, str) or not network.fallback:
+            raise ProfileError(f"profile {name}: network fallback must name a connection")
+    if network.fallback_after_sec <= 0:
+        raise ProfileError(f"profile {name}: fallback_after_sec must be positive")
 
     services = tuple(need("services"))
     unknown = set(services) - KNOWN_SERVICES
@@ -237,7 +223,6 @@ def _spec(name: str, raw: dict[str, Any], known_units: tuple[str, ...]) -> Profi
         name=profile,
         mission=mission,
         network=network,
-        external_units=external,
         services=services,
         dashboard=bool(raw.get("dashboard", False)),
         persistence=persistence,
@@ -265,27 +250,27 @@ def load(path: Path | None = None) -> ProfileConfig:
     if not profiles_raw:
         raise ProfileError(f"{target}: no profiles defined")
 
-    # The registry first: it is what a profile's own external_units list is
-    # validated against, so it has to exist before any profile is read.
-    units = tuple(
-        ExternalUnit(
-            unit=str(u["unit"]),
-            requires_internet=bool(u.get("requires_internet", False)),
+    if "external_units" in raw:
+        # Removed on 2026-12-04 together with everything the Pi used to host
+        # beside the satellite. Refused rather than ignored: a registry that
+        # parses and does nothing would read as a lever that still works.
+        raise ProfileError(
+            f"{target}: external_units is no longer supported — the satellite hosts "
+            "nothing but itself"
         )
-        for u in raw.get("external_units") or []
-    )
-    known_units = tuple(dict.fromkeys(u.unit for u in units))
 
     profiles = {}
     for name, body in profiles_raw.items():
-        spec = _spec(name, body or {}, known_units)
+        if isinstance(body, dict) and "external_units" in body:
+            raise ProfileError(f"profile {name}: external_units is no longer supported")
+        spec = _spec(name, body or {})
         profiles[spec.name] = spec
 
     try:
-        default = Profile(raw.get("default_profile", Profile.HOSTED.value))
+        default = Profile(raw.get("default_profile", Profile.GROUND.value))
     except ValueError as exc:
         raise ProfileError(f"{target}: bad default_profile") from exc
     if default not in profiles:
         raise ProfileError(f"{target}: default_profile {default.value} is not defined")
 
-    return ProfileConfig(default=default, profiles=profiles, external_units=units)
+    return ProfileConfig(default=default, profiles=profiles)

@@ -10,20 +10,20 @@ nobody looking at it.
 **The measurement is what decides.** Not the file: "there is no mains at boot"
 means the satellite is demonstrably not on a desk, and it is what keeps the
 dangerous case safe by construction — a satellite brought home flat and plugged
-in *has* mains, so it comes up in `HOSTED` with SSH exactly as it always has.
+in *has* mains, so it comes up in `GROUND` with SSH exactly as it always has.
 The file only names which profile that measurement is allowed to restore.
 
-Five conditions, all of which must hold. Each is here because it refuses a case
+Six conditions, all of which must hold. Each is here because it refuses a case
 that would otherwise be indistinguishable from a trip:
 
 1. **HOSTD is still holding the profile it applied at boot** (`boot`). This is
    what tells a real boot from a ``systemctl restart cubesat@obc``: a human who
    has already asked for a profile has said what they want, and this must not
    argue with them.
-2. **The previous run was in a resumable profile** — `FLIGHT` alone. `EXPO` on
-   battery with no operator is pointless, `DIAG` lives on a desk with mains, and
-   the rest do not record. Kept as a set rather than as a comparison so the
-   answer to "which profiles resume themselves" is one readable line.
+2. **The previous run was in a resumable profile** — `FLIGHT` alone. `GROUND`
+   is where every boot lands anyway, and `MAINTENANCE` has a human on it. Kept
+   as a set rather than as a comparison so the answer to "which profiles resume
+   themselves" is one readable line.
 3. **No mains** (`external_power` false), from EPS' own reading of the X728 PLD
    pin. Withheld rather than assumed: with no `eps_status` at all there is no
    resume, because a missing measurement is not a measurement of no mains — and
@@ -36,6 +36,12 @@ that would otherwise be indistinguishable from a trip:
    session has lived `settle_sec`, so three means three *short* lives in a row.
    Deliberately not one — a parachute opening is a burst of jolts, and a burst
    must not exhaust the budget the descent needs.
+6. **The run did not end with a `reboot` from the ground** (2026-12-04). HOSTD
+   writes ``ended_by: reboot`` into ``last-profile`` before carrying one out.
+   Asked for from a phone in a field, a reboot means "give me the satellite
+   back": resuming `FLIGHT` with the Wi-Fi off would answer it with the exact
+   state it was sent to end — and with no mains, every other fence would have
+   let it through.
 
 Every refusal carries a reason, and the reason is transmitted (`comms/service.py`
 → `_boot_beacon`). A satellite that silently declines to resume is
@@ -66,6 +72,7 @@ TTL_EXPIRED = "ttl"
 BOOT_LOOP = "loop"
 NO_EVIDENCE = "noeps"
 NOT_RESUMABLE = "profile"
+REBOOT = "reboot"
 
 
 @dataclass(frozen=True)
@@ -86,7 +93,7 @@ class Verdict:
     ``previous`` is the interrupted profile whenever there was one worth
     considering — set even on a refusal, because it is what makes the refusal
     worth transmitting. When it is None nothing resumable was interrupted, and
-    the satellite stays quiet: a desk reboot in ``HOSTED`` is not news, and news
+    the satellite stays quiet: a desk reboot in ``GROUND`` is not news, and news
     is what airtime on a shared mesh is for.
     """
 
@@ -124,6 +131,8 @@ def candidate_from(
     # From here the interrupted profile is one this satellite would resume, so
     # every exit below carries it and is therefore worth saying out loud.
     name = profile.value
+    if previous.get("ended_by") == "reboot":
+        return Verdict(resumed=False, reason=REBOOT, previous=name)
     count = previous.get("resume_count")
     count = count if isinstance(count, int) and not isinstance(count, bool) else 0
     if count >= max_consecutive:

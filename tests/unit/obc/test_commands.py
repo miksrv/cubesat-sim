@@ -5,7 +5,7 @@ from cubesat.obc.commands import Command, parse, profile_request
 
 
 @pytest.mark.parametrize(
-    "name", ["set_profile", "safe_mode", "recover", "restart_service"]
+    "name", ["set_profile", "safe_mode", "recover", "restart_service", "reboot"]
 )
 def test_the_mission_decisions_are_ours(name):
     assert parse({"command": name}).name == name
@@ -46,7 +46,7 @@ def test_a_malformed_command_field_is_dropped_not_raised(payload):
     assert parse(payload) is None
 
 
-@pytest.mark.parametrize("params", [None, "EXPO", ["EXPO"], 7])
+@pytest.mark.parametrize("params", [None, "GROUND", ["GROUND"], 7])
 def test_params_that_are_not_an_object_become_no_params(params):
     assert parse({"command": "safe_mode", "params": params}).params == {}
 
@@ -77,16 +77,18 @@ def test_the_profile_name_is_not_validated_here():
     )
 
 
-@pytest.mark.parametrize("profile", [None, "", 5, {"name": "EXPO"}])
+@pytest.mark.parametrize("profile", [None, "", 5, {"name": "GROUND"}])
 def test_a_request_without_a_profile_name_is_unusable(profile):
     assert profile_request(Command(commands.SET_PROFILE, params={"profile": profile})) is None
 
 
-@pytest.mark.parametrize("ttl", [None, 0, -30, "600", True, [600]])
+@pytest.mark.parametrize(
+    "ttl", [None, 0, -30, "600", True, [600], float("inf"), float("-inf"), float("nan")]
+)
 def test_a_ttl_that_is_not_a_positive_number_is_dropped_not_refused(ttl):
     # Losing an expiry is a smaller problem than refusing the profile change,
     # which is probably somebody's way back out of FLIGHT.
-    request = profile_request(Command(commands.SET_PROFILE, params={"profile": "DIAG",
+    request = profile_request(Command(commands.SET_PROFILE, params={"profile": "FLIGHT",
                                                                    "ttl_minutes": ttl}))
     assert request is not None
     assert request.ttl_minutes is None
@@ -94,7 +96,7 @@ def test_a_ttl_that_is_not_a_positive_number_is_dropped_not_refused(ttl):
 
 def test_a_float_ttl_is_accepted_as_minutes():
     request = profile_request(
-        Command(commands.SET_PROFILE, params={"profile": "DIAG", "ttl_minutes": 90.0})
+        Command(commands.SET_PROFILE, params={"profile": "FLIGHT", "ttl_minutes": 90.0})
     )
     assert request.ttl_minutes == 90
 
@@ -102,6 +104,20 @@ def test_a_float_ttl_is_accepted_as_minutes():
 @pytest.mark.parametrize("label", [None, "", 3])
 def test_an_unusable_label_becomes_no_label(label):
     request = profile_request(
-        Command(commands.SET_PROFILE, params={"profile": "DEMO", "mission_label": label})
+        Command(commands.SET_PROFILE, params={"profile": "GROUND", "mission_label": label})
     )
     assert request.mission_label is None
+
+
+@pytest.mark.parametrize(
+    "request_id", ["a" * 65, "has space", "line\nbreak", "", "req/1", "€"]
+)
+def test_a_request_id_that_is_not_a_plain_token_is_treated_as_absent(request_id):
+    # It is logged here and, relayed, by root's HOSTD: a newline in it would be
+    # a forged log line in both.
+    assert parse({"command": "recover", "request_id": request_id}).request_id is None
+
+
+@pytest.mark.parametrize("request_id", ["req_010", "cli-1700000000.5", "a" * 64, "x:y"])
+def test_a_plain_request_id_survives(request_id):
+    assert parse({"command": "recover", "request_id": request_id}).request_id == request_id

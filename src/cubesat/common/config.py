@@ -95,36 +95,31 @@ RUN_DIR = Path(os.getenv("CUBESAT_RUN_DIR", "/run/cubesat"))
 LOG_DIR = Path(os.getenv("CUBESAT_LOG_DIR", "/var/log/cubesat"))
 
 DB_PATH = DATA_DIR / "comms.db"
-DIAG_DB_PATH = DATA_DIR / "diag.db"
 PHOTOS_DIR = DATA_DIR / "photos"
 
 
 def photos_root_for(database: str | Path, root: Path | None = None) -> Path:
     """Which photo root a mission recorded in ``database`` files its frames under.
 
-    There are two databases and they number their missions independently, both
-    from 1, so one ``photos/<mission_id>/`` for both is a collision: a DIAG
-    bench run and a FLIGHT trip that happen to be mission 3 share a directory,
-    and deleting the first takes the second's photographs with it.
+    One database today, ``comms.db``, and it files under the bare ``photos/`` it
+    has always had. Until 2026-12-04 there were two — ``DIAG`` wrote
+    ``diag.db``, whose frames lived under the sibling ``photos-diag/`` — and the
+    mapping is kept because the reason for it outlives ``DIAG``: databases
+    number their missions independently, from 1, so a second one sharing
+    ``photos/`` would let deleting its mission 3 take a trip's photographs with
+    it. Every caller still goes through here, so a second database cannot
+    quietly inherit ``comms.db``'s directory by being forgotten.
 
-    The mission database keeps the bare ``photos/`` it has always had — nothing
-    on an existing card moves — and every other database gets a root of its
-    own, ``photos-diag/`` for ``diag.db``. That is deliberately a sibling rather
-    than ``photos/<db>/<mission_id>/``: the leaf name stays a plain run of
-    digits, which is the allowlist ``dhs/retention.py`` fences the most
-    destructive code in this project with, and DIAG is a handful of bench runs
-    that do not deserve a level of nesting in front of every trip ever taken.
-
-    Derived rather than tabulated, so a third database cannot quietly inherit
-    ``comms.db``'s directory by being forgotten here. The name comes from
-    ``Path.stem``, which is always a single path segment: a database path
-    arriving off the wire — PAYLOAD reads one from ``dhs_status`` — can name a
-    root, never a place.
+    A sibling rather than ``photos/<db>/<mission_id>/``: the leaf name stays a
+    plain run of digits, which is the allowlist ``dhs/retention.py`` fences the
+    most destructive code in this project with. The name comes from
+    ``Path.stem``, always a single path segment: a database path arriving off
+    the wire — PAYLOAD reads one from ``dhs_status`` — can name a root, never a
+    place.
 
     ``root`` is the mission database's root for callers that hold their own —
-    the dashboard is handed one — and every sibling is derived from *that*,
-    so a caller with a redirected root has both of its roots redirected rather
-    than one of each. It defaults to ``PHOTOS_DIR``, read at call time.
+    the dashboard is handed one — and every sibling is derived from *that*.
+    It defaults to ``PHOTOS_DIR``, read at call time.
     """
     base = root if root is not None else PHOTOS_DIR
     path = Path(database)
@@ -133,21 +128,41 @@ def photos_root_for(database: str | Path, root: Path | None = None) -> Path:
     return base.parent / f"{base.name}-{path.stem}"
 
 
-#: Written by HOSTD after every profile application, as JSON. It never decides
-#: whether to restore a profile — only *which* one, and only after the physical
-#: evidence has already said yes: no mains at boot. See "the profile is not
-#: persisted" in docs/concept.md, and ``obc/resume.py`` for the rule that reads
-#: it. Everything else about it is information: ``cubesat status`` prints it.
-LAST_PROFILE_FILE = DATA_DIR / "last-profile"
+#: HOSTD's own directories, root-only (2026-12-04). Everything HOSTD writes
+#: lives here and nowhere the ``cubesat`` account can write: DATA_DIR, RUN_DIR
+#: and LOG_DIR are ``cubesat``-owned and group-writable without the sticky bit,
+#: so a file root opens there by name is a file any ``cubesat`` process could
+#: first have replaced with a symlink to ``/etc/shadow``. That is flight
+#: software reaching root through the one process allowed to have it. Created by
+#: ``config/tmpfiles.d/cubesat.conf``, 0755 root:root, so ``cubesat status`` can
+#: still read what is in them. Derived from the shared directories' parents by
+#: default, so a development run pointed at ``./data`` keeps them out of /var.
+HOSTD_STATE_DIR = Path(
+    os.getenv("CUBESAT_HOSTD_STATE_DIR", str(DATA_DIR.parent / "cubesat-hostd"))
+)
+HOSTD_RUN_DIR = Path(os.getenv("CUBESAT_HOSTD_RUN_DIR", str(RUN_DIR.parent / "cubesat-hostd")))
+
+#: Written by HOSTD as JSON once the boot is settled and after every profile
+#: application since. It never decides whether to restore a profile — only
+#: *which* one, and only after the physical evidence has already said yes: no
+#: mains at boot. See "the profile is not persisted" in docs/concept.md, and
+#: ``obc/resume.py`` for the rule that reads it. Everything else about it is
+#: information: ``cubesat status`` prints it.
+LAST_PROFILE_FILE = HOSTD_STATE_DIR / "last-profile"
+#: The profile HOSTD is holding *in this boot*, in the same format. On a tmpfs,
+#: so a reboot clears it and a HOSTD process restart finds it: that difference
+#: is how HOSTD tells "the host booted, apply the default" from "I crashed and
+#: systemd restarted me, put back what was running" (2026-12-04).
+CURRENT_PROFILE_FILE = HOSTD_RUN_DIR / "current-profile"
 DASHBOARD_ROOT = Path(os.getenv("CUBESAT_DASHBOARD_ROOT", str(DATA_DIR / "dashboard")))
 
 #: All I2C traffic serialises on this lock: four processes share one bus clamped
 #: to 10 kHz, where a single read costs tens of milliseconds.
 I2C_LOCK_FILE = RUN_DIR / "i2c.lock"
 #: HOSTD's break-glass channel, for when the broker itself is down.
-HOSTD_SOCKET = RUN_DIR / "hostd.sock"
+HOSTD_SOCKET = HOSTD_RUN_DIR / "hostd.sock"
 #: Where a photograph goes when no mission is open. Under RUN_DIR because /run is
-#: a tmpfs: in DEMO and EXPO the frame is published as pixels and deleted, and
+#: a tmpfs: in GROUND the frame is published as pixels and deleted, and
 #: the SD card is never touched. It replaced photos/unfiled/, which retention was
 #: never allowed to remove and which therefore only grew (decided 2026-09-01).
 PHOTO_SCRATCH_DIR = RUN_DIR / "photo"
@@ -177,7 +192,7 @@ LORA_CHANNEL_INDEX: int = int(os.getenv("LORA_CHANNEL_INDEX", 1))
 
 # ── Services ────────────────────────────────────────────────────────────────
 #: 80, not 8080 (2026-09-05). The dashboard's address is what goes on a demo
-#: card and on the QR sticker in EXPO — `http://cubesat.local`,
+#: card and on the QR sticker for the access point — `http://cubesat.local`,
 #: `http://192.168.66.1/` — and both were written without a port while the
 #: service listened on 8080, so the first sticker would have opened nothing.
 #: Binding a privileged port from an unprivileged service is what
@@ -241,8 +256,8 @@ RESUME_EVIDENCE_TIMEOUT_SEC: float = float(
 _dhs = _yaml.get("dhs", {})
 
 #: The floor on how often an attitude sample is recorded, in seconds. One
-#: ceiling across every profile and state — DIAG runs ADCS at 10 Hz, and the
-#: card is what pays for that, not the bus.
+#: ceiling across every profile and state: a faster ADCS cadence is paid for by
+#: the card, not the bus.
 DHS_ATTITUDE_MIN_INTERVAL_SEC: float = float(
     os.getenv("DHS_ATTITUDE_MIN_INTERVAL_SEC", _dhs.get("attitude_min_interval_sec", 1.0))
 )

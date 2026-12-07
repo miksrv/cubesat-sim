@@ -13,7 +13,7 @@ import pytest
 
 from cubesat.common import config
 from cubesat.hostd import executor as executor_module
-from cubesat.hostd.allowlist import Allowlist, Refused
+from cubesat.hostd.allowlist import DASHBOARD_UNIT, Allowlist, Refused
 from cubesat.hostd.executor import (
     DEFAULT_TIMEOUT_SEC,
     MOCK_HOST_ENV,
@@ -66,7 +66,7 @@ class ScriptedExecutor(RecordingExecutor):
 def host():
     """A HostActions over the standard allowlist and a no-op executor."""
     executor = ScriptedExecutor()
-    return HostActions(executor, Allowlist(["telegram-bot.service"])), executor
+    return HostActions(executor, Allowlist()), executor
 
 
 # ── Result ──────────────────────────────────────────────────────────────────
@@ -227,10 +227,10 @@ def test_a_refused_unit_starts_no_process_at_all(host):
 def test_starting_and_stopping_a_permitted_unit(host):
     actions, executor = host
     actions.start("cubesat@adcs.service")
-    actions.stop("telegram-bot.service")
+    actions.stop(DASHBOARD_UNIT)
     assert executor.calls == [
         ("systemctl", "start", "cubesat@adcs.service"),
-        ("systemctl", "stop", "telegram-bot.service"),
+        ("systemctl", "stop", DASHBOARD_UNIT),
     ]
 
 
@@ -291,3 +291,24 @@ def test_a_poweroff_that_fails_is_raised_so_obc_learns_the_host_is_still_up(host
     executor.fails = (("systemctl", "poweroff"),)
     with pytest.raises(ExecutorError, match="poweroff"):
         actions.poweroff("battery_critical")
+
+
+def test_reboot_takes_no_arguments_so_the_reason_cannot_become_one(host, caplog):
+    actions, executor = host
+    with caplog.at_level("WARNING"):
+        actions.reboot("ground command")
+    assert executor.calls == [("systemctl", "reboot")]
+    assert "rebooting: ground command" in caplog.text
+
+
+def test_a_reboot_that_fails_is_raised(host):
+    actions, executor = host
+    executor.fails = (("systemctl", "reboot"),)
+    with pytest.raises(ExecutorError, match="systemctl reboot"):
+        actions.reboot("ground command")
+
+
+def test_the_mock_host_answers_the_connection_state_query():
+    result = RecordingExecutor().run(["nmcli", "-g", "GENERAL.STATE", "device", "show", "wlan0"])
+    assert result.ok
+    assert result.stdout.startswith("100 ")

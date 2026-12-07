@@ -46,9 +46,9 @@ def test_an_interrupted_flight_is_a_candidate():
 
 
 def test_only_flight_resumes_itself():
-    # EXPO on battery with nobody present is pointless and DEMO is a desk, so
-    # neither is worth coming back up without SSH for.
-    for profile in ("EXPO", "DEMO", "DIAG", "HOSTED", "MAINTENANCE"):
+    # GROUND and MAINTENANCE are desks, so neither is worth coming back up
+    # without SSH for. The retired names are files written by an older build.
+    for profile in ("GROUND", "MAINTENANCE", "EXPO", "DEMO", "DIAG", "HOSTED"):
         verdict = weigh(previous(profile))
         assert verdict.candidate is None
         assert verdict.reason == resume.NOT_RESUMABLE
@@ -122,3 +122,21 @@ def test_a_nonsense_count_reads_as_none_taken():
 def test_a_label_that_is_not_a_name_is_dropped_rather_than_carried():
     for junk in ("", None, 7, {"$ne": None}):
         assert weigh(previous(mission_label=junk)).candidate.mission_label is None
+
+
+# ── a reboot asked for from the ground ───────────────────────────────────────
+
+
+def test_a_flight_ended_by_a_ground_reboot_is_not_resumed():
+    # The operator asked for the satellite back; every boot lands in GROUND,
+    # and a FLIGHT walking off on its own would undo exactly that request.
+    verdict = weigh(previous(ended_by="reboot"))
+    assert verdict.candidate is None
+    assert verdict.reason == resume.REBOOT
+    # Said out loud: the reboot was asked for, so its answer is worth a line.
+    assert verdict.previous == "FLIGHT"
+
+
+def test_any_other_ending_is_not_a_reboot():
+    verdict = weigh(previous(ended_by="something else"))
+    assert verdict.candidate is not None

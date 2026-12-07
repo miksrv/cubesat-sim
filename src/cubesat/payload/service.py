@@ -61,6 +61,11 @@ Nothing on the card is deleted — retention belongs to DHS — and the science 
 is not gated on it, because a reading that is small, bounded and explains what
 went wrong is the last thing to give up.
 
+**Live video is PAYLOAD's too** (2026-12-06), because the camera is: see
+``live.py``. It is permitted where the profile says ``live_video: true`` and the
+state permits the camera, runs only while watched, and is reported on
+``payload_status.live_video`` so a page knows whether to offer the button.
+
 **PAYLOAD does not own missions.** DHS does, and PAYLOAD learns the id from the
 retained ``dhs_status``. With no id — DHS not running, or a profile that records
 nothing — a photograph is written to the tmpfs, published as pixels and deleted:
@@ -76,12 +81,17 @@ from pathlib import Path
 from typing import Any
 
 from cubesat.common import config
+from cubesat.common import profiles as profiles_module
+from cubesat.common.profiles import ProfileConfig, ProfileError
 from cubesat.common.service import Service
 from cubesat.common.states import MissionState
 from cubesat.common.topics import (
     REASON_CAMERA,
     REASON_NOSPACE,
     REASON_STATE,
+    RESULT_DONE,
+    RESULT_FAILED,
+    RESULT_REFUSED,
     STATUS_ERROR,
     STATUS_SUCCESS,
     TOPICS,
@@ -96,6 +106,7 @@ from cubesat.payload.camera import (
     StorageFull,
     refusal,
 )
+from cubesat.payload.live import REFUSED_CAMERA, REFUSED_PROFILE, REFUSED_STATE, LiveVideo
 
 TAKE_PHOTO = "take_photo"
 
@@ -125,8 +136,12 @@ class PayloadService(Service):
         self,
         sensor: EnvironmentSensor | None = None,
         camera: Camera | None = None,
+        profiles: ProfileConfig | None = None,
     ) -> None:
         super().__init__()
+        #: Read for one flag, ``live_video``. The profile itself arrives on
+        #: obc_status; what it permits is read here, like COMMS reads downlink.
+        self._profiles = profiles if profiles is not None else profiles_module.load()
         self._sensor = sensor if sensor is not None else registry.environment()
         self._controller = CameraController(
             camera if camera is not None else registry.camera(), log=self.log
@@ -149,6 +164,15 @@ class PayloadService(Service):
         self._photos_root: Path | None = None
         #: The last GNSS sub-object that carried a fix, with its own timestamp.
         self._position: dict[str, Any] | None = None
+        self._live = LiveVideo(
+            self._controller,
+            gate=self._live_refusal,
+            on_change=self._publish_status,
+            log=self.log,
+        )
+        #: What the last status said about live video being permitted, so a
+        #: change of profile or state republishes it exactly once.
+        self._live_permitted: bool | None = None
 
     # ── lifecycle ───────────────────────────────────────────────────────────
 
@@ -161,6 +185,7 @@ class PayloadService(Service):
         not optimism.
         """
         self._clear_retained_photo()
+        self._live.start()
         self._sensor_present = self._probe("SEN0501 environment", self._sensor)
         if self._sensor_present:
             # Report in NOW, with the camera honestly null: the camera probe
@@ -267,9 +292,11 @@ class PayloadService(Service):
         if refusal(current) is not None and self._controller.mission_photos.active:
             self.log.warning("mission state is now %s; stopping photography", current.value)
         self._reconcile_mission_photos()
+        self._reconcile_live()
 
     def on_stop(self) -> None:
-        """Give the camera back and let the frame thread finish."""
+        """End live video, give the camera back and let the frame thread finish."""
+        self._live.stop()
         self._controller.close()
         close = getattr(self._sensor, "close", None)
         if close is not None:
@@ -284,6 +311,10 @@ class PayloadService(Service):
             self._on_dhs_status(data)
         elif topic == TOPICS["adcs_status"]:
             self._on_adcs_status(data)
+        elif topic == TOPICS["obc_status"]:
+            # The base class has already taken the profile from it; a profile
+            # change is what can revoke live video without a state change.
+            self._reconcile_live()
 
     def _on_dhs_status(self, data: dict[str, Any]) -> None:
         """Take the mission id **and the database it belongs to** from DHS, which owns both.
@@ -382,6 +413,17 @@ class PayloadService(Service):
             # The image itself, and only here. See the module docstring.
             photo_base64=base64.b64encode(capture.photo.path.read_bytes()).decode("ascii"),
         )
+        where = (
+            f"mission {capture.mission_id}, frame {capture.sequence}"
+            if capture.mission_id is not None
+            else "not filed: no mission open"
+        )
+        self.report(
+            TAKE_PHOTO,
+            request_id,
+            RESULT_DONE,
+            f"photo {capture.photo.path.name}, {capture.size_bytes // 1024} KB ({where})",
+        )
         if capture.mission_id is None:
             # No mission, so the frame was written to the tmpfs and has now been
             # delivered as pixels: there is nothing left to keep and nothing on
@@ -426,6 +468,34 @@ class PayloadService(Service):
             self._controller.stop_mission_photos()
         self._publish_status()
 
+    # ── live video ──────────────────────────────────────────────────────────
+
+    def _live_refusal(self) -> tuple[str, str] | None:
+        """Why live video may not run right now, or None if it may."""
+        profile = self.profile
+        try:
+            allowed = profile is not None and self._profiles.get(profile).live_video
+        except ProfileError:
+            allowed = False
+        if not allowed:
+            name = profile.value if profile is not None else "unknown"
+            return f"Live video is not permitted in profile {name}", REFUSED_PROFILE
+        reason = refusal(self.mission_state)
+        if reason is not None:
+            return reason, REFUSED_STATE
+        if self._camera_present is False:
+            return "The camera is not answering", REFUSED_CAMERA
+        return None
+
+    def _reconcile_live(self) -> None:
+        """Revoke what is no longer permitted; republish when that changed."""
+        refused = self._live_refusal()
+        if refused is not None and self._live.viewers:
+            self._live.revoke(refused[0])
+        permitted = refused is None
+        if permitted != self._live_permitted:
+            self._publish_status()
+
     def _publish_frame(self, capture: Capture) -> None:
         """One mission frame: where it is and what it is, never the image."""
         self._note_camera(True)
@@ -451,6 +521,9 @@ class PayloadService(Service):
         code (``err=nospace``) and the dashboard carries the sentence.
         """
         self.log.warning("%s", reason)
+        # The camera failing is the one refusal that was attempted first.
+        status = RESULT_FAILED if code == REASON_CAMERA else RESULT_REFUSED
+        self.report(TAKE_PHOTO, request_id, status, reason, reason_code=code)
         self.publish(
             "payload_photo",
             request_id=request_id,
@@ -479,9 +552,11 @@ class PayloadService(Service):
         if present != self._camera_present:
             self._camera_present = present
             self._publish_status()
+            self._reconcile_live()
 
     def _publish_status(self) -> None:
         """The retained status: what answered, what is running, where it goes."""
+        self._live_permitted = self._live_refusal() is None
         self.publish(
             "payload_status",
             qos=1,
@@ -499,6 +574,7 @@ class PayloadService(Service):
             # a science fair.
             storage=self._controller.storage().as_dict(),
             mission_photos=self._controller.mission_photos.as_dict(),
+            live_video={"permitted": self._live_permitted, **self._live.as_dict()},
             mission_id=self._mission_id,
             photo_dir=str(self._controller.path_for(self._mission_id, self._photos_root)),
         )

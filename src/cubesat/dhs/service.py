@@ -79,7 +79,7 @@ from cubesat.common.states import (
     Persistence,
     Profile,
 )
-from cubesat.common.topics import TOPICS
+from cubesat.common.topics import RESULT_DONE, RESULT_FAILED, RESULT_REFUSED, TOPICS
 from cubesat.dhs import recorder as recorder_module
 from cubesat.dhs import retention, schema
 from cubesat.dhs.missions import Deletion, Mission, MissionStore
@@ -397,7 +397,9 @@ class DhsService(Service):
             conn = schema.connect(target, self.log)
         except (schema.SchemaError, sqlite3.Error, OSError):
             self.log.exception("cannot open %s to delete mission %d", target, mission_id)
-            self._report_delete(request_id, mission_id, error=f"cannot open {target.name}")
+            self._report_delete(
+                request_id, mission_id, error=f"cannot open {target.name}", failed=True
+            )
             return
         try:
             self._erase(MissionStore(conn, self.log), target, mission_id, request_id)
@@ -425,7 +427,10 @@ class DhsService(Service):
         except (sqlite3.Error, OSError):
             self.log.exception("could not delete mission %d from %s", mission_id, path)
             self._report_delete(
-                request_id, mission_id, error=f"mission {mission_id} could not be deleted"
+                request_id,
+                mission_id,
+                error=f"mission {mission_id} could not be deleted",
+                failed=True,
             )
             return
         if deletion is None:
@@ -449,6 +454,7 @@ class DhsService(Service):
         error: str | None = None,
         files: int = 0,
         reclaimed: int = 0,
+        failed: bool = False,
     ) -> None:
         """Answer the ground on ``dhs_status``, and republish it now.
 
@@ -464,6 +470,19 @@ class DhsService(Service):
         """
         if error is not None:
             self.log.warning("delete_mission refused: %s", error)
+            # ``failed`` is the database or the disk letting DHS down; every
+            # other ``error`` is a fence, and nothing was attempted.
+            self.report(
+                DELETE_MISSION, request_id, RESULT_FAILED if failed else RESULT_REFUSED, error
+            )
+        else:
+            self.report(
+                DELETE_MISSION,
+                request_id,
+                RESULT_DONE,
+                f"mission {mission_id} deleted: "
+                f"{deletion.rows if deletion is not None else 0} rows, {files} photos",
+            )
         self._last_delete = {
             "at": time.time(),
             "request_id": request_id,

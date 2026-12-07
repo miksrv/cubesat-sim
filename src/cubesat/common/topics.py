@@ -18,6 +18,20 @@ TOPICS: dict[str, str] = {
     # mesh channel it must have arrived on is COMMS' own rule, applied before
     # any of this — see comms/service.py -> _refuse_uplink.
     "command": "cubesat/command",
+    # Satellite -> ground: what became of a command, from whichever service
+    # handled it (2026-12-06). Before this topic a command's only answer was
+    # its side effect — a photograph changing, a state flipping on a status
+    # topic — and a command that did nothing at all looked exactly like one
+    # still in progress. Every handler now says accepted, done, refused or
+    # failed in one sentence, with the command's ``request_id`` so a console
+    # can print the answer under the line that asked. A command that goes
+    # through HOSTD answers twice: OBC's ``accepted``, then HOSTD's ``done`` or
+    # ``failed`` once systemd has had its say. Not retained: an answer belongs
+    # to the console that was waiting for it, and a page opened later would
+    # read a stale "done" as something that just happened. Readable by a
+    # browser under ``cubesat/#``; writable by none — the ACL's write rule is
+    # ``cubesat/command`` exactly, which this topic is not.
+    "command_result": "cubesat/command/result",
     # OBC -> HOSTD, and back. host/status reports the ACHIEVED profile
     # separately from the requested one.
     "host_command": "cubesat/host/command",
@@ -99,10 +113,10 @@ RETAINED = frozenset(
 # import it — which is how a bus architecture quietly grows a dependency graph.
 
 #: ``kind``: a photograph somebody asked for, against one a mission took of
-#: itself on its 300 s cadence. One topic, two payload shapes — see the topic's
+#: itself on its 30 s cadence. One topic, two payload shapes — see the topic's
 #: own comment above for why only one of them carries the image. The distinction
 #: is load-bearing for the radio ack too: an ack window is 10 s wide against a
-#: 300 s cadence, so roughly one ``!photo`` in thirty would otherwise be answered
+#: 30 s cadence, so roughly one ``!photo`` in three would otherwise be answered
 #: with the mission's own frame — a plausible wrong number rather than an error.
 #:
 #: ``KIND_MISSION`` was ``"timelapse"`` until 2026-09-01, and that rename is the
@@ -126,6 +140,24 @@ STATUS_ERROR = "ERROR"
 REASON_STATE = "state"
 REASON_NOSPACE = "nospace"
 REASON_CAMERA = "camera"
+
+
+# ── what cubesat/command/result carries ─────────────────────────────────────
+#
+# ``status``: four outcomes, and each sends a person somewhere different.
+# ``accepted`` means more is coming from another service (HOSTD, or a timer);
+# the other three are the last word on that ``request_id``.
+
+#: Taken on, and the outcome will follow from whoever carries it out.
+RESULT_ACCEPTED = "accepted"
+#: Carried out; the message says what changed.
+RESULT_DONE = "done"
+#: Not attempted: the command does not apply here and now. Nothing changed.
+RESULT_REFUSED = "refused"
+#: Attempted, and it did not work. Something may be half-way.
+RESULT_FAILED = "failed"
+
+RESULT_STATUSES = (RESULT_ACCEPTED, RESULT_DONE, RESULT_REFUSED, RESULT_FAILED)
 
 
 def envelope(**fields: Any) -> str:

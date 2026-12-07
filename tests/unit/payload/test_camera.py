@@ -27,8 +27,8 @@ Usage = collections.namedtuple("Usage", "total used free")
 #: A GNSS sub-object as it arrives on adcs_status, with the age PAYLOAD stamps
 #: on it — the bench fix from docs/hardware-tel0157-gnss.md.
 BENCH_POSITION = {
-    "lat": 37.676896,
-    "lon": -121.876561,
+    "lat": 64.141872,
+    "lon": -21.926881,
     "alt": 116.59,
     "speed": 0.0,
     "fix": True,
@@ -55,6 +55,9 @@ class FakeCamera:
         self._active = 0
         self._lock = threading.Lock()
         self.max_concurrent = 0
+        #: The live-video consumer while a stream runs, and how many started.
+        self.on_frame = None
+        self.streams = 0
 
     def probe(self) -> bool:
         return not self.fail
@@ -78,6 +81,20 @@ class FakeCamera:
             with self._lock:
                 self._active -= 1
 
+    def start_stream(self, on_frame) -> None:
+        if self.fail:
+            raise OSError("camera went away")
+        self.on_frame = on_frame
+        self.streams += 1
+
+    def stop_stream(self) -> None:
+        self.on_frame = None
+
+    def emit(self, frame: bytes = JPEG_BYTES) -> None:
+        """One frame from the encoder, as the driver's thread would deliver it."""
+        if self.on_frame is not None:
+            self.on_frame(frame)
+
     def close(self) -> None:
         self.closed = True
 
@@ -88,7 +105,7 @@ def fast(monkeypatch):
 
     The floor is a guard against a camera running flat out, not a property any
     of these tests are about — and it has a test of its own below. The interval
-    is patched rather than read from the shipped config, which is 300 s.
+    is patched rather than read from the shipped config, which is 30 s.
     """
     monkeypatch.setattr(camera_module, "MIN_MISSION_INTERVAL_SEC", 0.001)
     monkeypatch.setattr(config, "PHOTO_MISSION_INTERVAL_SEC", 0.01)
@@ -301,7 +318,7 @@ def test_the_sidecar_records_the_moment_the_photo_belongs_to(controller):
     sidecar = capture.sidecar
     assert sidecar["mission_id"] == 42
     assert sidecar["mission_state"] == "NOMINAL"
-    assert sidecar["position"]["lat"] == 37.676896
+    assert sidecar["position"]["lat"] == 64.141872
     assert sidecar["captured_at"].endswith("Z")
     assert (sidecar["width"], sidecar["height"]) == (3280, 2464)
 
@@ -480,8 +497,8 @@ def test_a_mission_series_captures_frames_in_sequence(fast, controller):
 
 
 def test_the_first_frame_does_not_wait_out_an_interval(fast, mission_interval, controller):
-    # A mission opening should start photographing now: at the shipped 300 s, a
-    # frame withheld until the end of the first interval is five minutes of a
+    # A mission opening should start photographing now: even at the shipped 30 s, a
+    # frame withheld until the end of the first interval is the start of the
     # trip nobody photographed.
     control, _ = controller
     mission_interval(30.0)
@@ -803,3 +820,38 @@ def test_the_reported_storage_is_what_payload_status_says(controller, free_space
         "min_free_mb": float(config.PHOTOS_MIN_FREE_MB),
         "blocked": False,
     }
+
+
+# ── live video ──────────────────────────────────────────────────────────────
+
+
+def test_streaming_holds_off_the_idle_close(tmp_path, monkeypatch):
+    # A viewer is a use, continuously: the idle close must not pull the sensor
+    # out from under a stream.
+    monkeypatch.setattr(config, "CAMERA_IDLE_CLOSE_SEC", 60.0)
+    camera = FakeCamera()
+    control = CameraController(camera, photos_dir=tmp_path / "p", scratch_dir=tmp_path / "s")
+    control.probe()
+    control.start_stream(lambda _frame: None)
+    control.start_stream(lambda _frame: None)  # already running: nothing more
+    assert camera.streams == 1
+    control._idle_close(control._idle_generation)
+    assert camera.closed is False
+    control.stop_stream()
+    control.stop_stream()  # idempotent
+    # Stopping re-arms the close, and it now fires.
+    control._idle_close(control._idle_generation)
+    assert camera.closed is True
+    control.close()
+
+
+def test_a_stream_that_cannot_start_still_schedules_the_close(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "CAMERA_IDLE_CLOSE_SEC", 60.0)
+    camera = FakeCamera()
+    camera.fail = True
+    control = CameraController(camera, photos_dir=tmp_path / "p", scratch_dir=tmp_path / "s")
+    with pytest.raises(OSError):
+        control.start_stream(lambda _frame: None)
+    assert control.streaming is False
+    assert control._idle_timer is not None
+    control.close()

@@ -124,13 +124,22 @@ into a separate `diag.db` until 2026-12-04, and retired the `cadence_scale: 0.2`
 
 **A mission photographs itself.** No `start_timelapse`/`stop_timelapse` and no interval on the wire:
 while a mission is open and the state permits the camera, a frame is taken every
-`photos.mission_interval_sec` (300 s) and filed under the mission. With no mission open a photograph
+`photos.mission_interval_sec` (30 s; 300 s until 2026-12-06) and filed under the mission. With no mission open a photograph
 goes to `/run/cubesat/photo` — a tmpfs — is published on the retained `payload_photo`, and is
 deleted; nothing reaches the card. That retired `photos/unfiled/`, which retention was forbidden to
-clean and which therefore only grew. Note the consequence: at 300 s against a 60 s
-`idle_close_sec`, **every** mission frame is a cold capture — the worry behind bench check V11,
+clean and which therefore only grew. Note the consequence: at 30 s against a 20 s
+`idle_close_sec` (both lowered together on 2026-12-06, so the sensor still closes between frames), **every** mission frame is a cold capture — the worry behind bench check V11,
 measured on 2026-09-01 and settled there: a cold frame and a warm one came out indistinguishable
 (luma 94.2 against 94.6), and what a cold capture costs is latency, 0.97 s against 0.21 s.
+
+**Live video is PAYLOAD's, and only while somebody watches** (2026-12-06). PAYLOAD owns the camera,
+so it encodes the stream (hardware MJPEG) and serves it on loopback; DASHBOARD only passes it through
+as `/api/video`. It is permitted where a profile says `live_video: true` (only `GROUND`, and the
+loader refuses it without `dashboard: true`) and the state permits the camera, and the verdict is
+`payload_status.live_video.permitted`. The last viewer leaving stops the encoder, each session is
+capped at `video.max_session_sec`, and a descent or a profile switch revokes every stream at once.
+Do not put frames on MQTT or record them: the bus carries telemetry and the card is not for a desk
+demonstration.
 
 **A mission with no label is named after when it started** (`2026-09-01 07:12`). Supplying one is
 `--mission` on the CLI or `mission_label` on the wire; without it an unlabelled mission used to list
@@ -345,9 +354,19 @@ All topic strings live in `src/cubesat/common/topics.py` as `TOPICS` — always 
 `TOPICS["key"]`, never a literal string. Profile and state names are enums in
 `src/cubesat/common/states.py`, not bare strings.
 
+**The shape of every payload is in `src/cubesat/common/contract.py`, as JSON Schema** (2026-12-06),
+and the test suite enforces it: `tests/fakes/mqtt.py` validates every publish any test makes, so a
+field added to a payload without the schema, or a schema field nobody sends, fails `pytest`. Change
+both together and bump `CONTRACT_VERSION` — **major** for a removal, rename or type change,
+**minor** for an addition. The document (`python -m cubesat.contract`) is attached to every
+release as `contract.json`, served at `/api/contract`, and is what cubesat-groundstation's tests
+hold its decoders against. A test publishing a deliberately toy payload says so with
+`@pytest.mark.no_contract`; do not reach for that marker to quiet a real mismatch.
+
 | Key | Topic | Publisher | Retained |
 |---|---|---|---|
 | `command` | `cubesat/command` | any ground client, or COMMS relaying an uplink | no |
+| `command_result` | `cubesat/command/result` | whichever service handled the command | no |
 | `host_command` | `cubesat/host/command` | OBC | no |
 | `host_status` | `cubesat/host/status` | HOSTD | **yes** |
 | `obc_status` | `cubesat/obc/status` | OBC | **yes** |
@@ -390,6 +409,10 @@ turns a debuggable failure into a mystery. It also carries `previous` — `last-
 publishes them and still has no opinion about what they mean.
 
 Ground commands share the one `cubesat/command` topic; the `command` field selects the handler.
+**Every handler answers on `cubesat/command/result`** (2026-12-06): `accepted`, `done`, `refused`
+or `failed`, one sentence, the command's `request_id`. What goes through HOSTD answers twice (OBC
+`accepted`, HOSTD the outcome), and OBC mints a `request_id` for a command that came without one so
+the pair stays matched. A new command handler that does not answer is a console left waiting.
 **The vocabulary lives in `README.md` → The command vocabulary, and only there** — one table, every
 command in all three spellings (radio, shell, JSON). Do not restate it elsewhere: a second copy is
 a copy that disagrees after the first edit.
@@ -449,8 +472,9 @@ on `host_status` is read back off the radio rather than echoed from the file. It
 knowable only from a shell on the satellite, which is exactly what the access point exists to make
 unnecessary. Do not move the key into YAML, and do not drop `autoconnect no` from the connection:
 without it the satellite boots broadcasting instead of joining the home network. HOSTD raises it
-only when `GROUND` (or `MAINTENANCE`) has waited `fallback_after_sec` (60 s) for a saved network and
-none was joined; `host_status.network.fallback` says that is why the AP is up.
+only when `GROUND` (or `MAINTENANCE`) has asked for every saved network by name,
+`fallback_attempts` (2) rounds of the whole list (2026-12-06; it used to wait 60 s for
+NetworkManager to pick one by itself), and none was joined; `host_status.network.fallback` says that is why the AP is up.
 
 Profiles are **data, not code**: adding a profile must not require editing `OBC`. `HOSTD` acts only
 on an explicit allowlist — the `cubesat@*` mission instances, the dashboard and `avahi-daemon`,
@@ -621,5 +645,8 @@ gone from this repo** — `COMMS` names one channel, the radio, and posts to not
 client is being reworked into **one interface over several data sources**: the satellite's
 own `DASHBOARD` service, a mission exported to a static file for a public demo with no backend at
 all, and later a USB Meshtastic receiver. The PHP and MySQL half is removed. The satellite carries
-no UI code of its own — the build arrives as an artifact. The agreed boundary between the two
+no UI code of its own — the build arrives as an artifact. Since 2026-12-06 that artifact is a release
+asset — `dashboard-live.tar.gz` on a cubesat-groundstation release, which
+`scripts/deploy-dashboard.sh <tag|latest>` downloads — and the two repositories agree on the wire
+through `contract.json` (see MQTT Contract) rather than by care. The agreed boundary between the two
 repositories is `cubesat-groundstation/docs/dashboard-architecture.md`.

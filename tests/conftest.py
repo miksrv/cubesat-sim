@@ -22,6 +22,9 @@ os.environ.setdefault("CUBESAT_LOG_DIR", str(_TMP / "log"))
 os.environ.setdefault("CUBESAT_HOSTD_STATE_DIR", str(_TMP / "hostd-state"))
 os.environ.setdefault("CUBESAT_HOSTD_RUN_DIR", str(_TMP / "hostd-run"))
 os.environ.setdefault("CUBESAT_MOCK_HARDWARE", "1")
+# Live video binds a loopback port in PAYLOAD; 0 lets the OS pick a free one,
+# so tests never collide with each other or with a satellite on this machine.
+os.environ.setdefault("CUBESAT_VIDEO_PORT", "0")
 for _key in (
     "CUBESAT_DATA_DIR",
     "CUBESAT_RUN_DIR",
@@ -33,7 +36,25 @@ for _key in (
 
 import pytest  # noqa: E402
 
+from tests.fakes import mqtt as fake_mqtt  # noqa: E402
 from tests.fakes.mqtt import FakeMqttClient  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def wire_contract(request):
+    """Fail any test in which a service published a payload the contract forbids.
+
+    This is what makes ``common/contract.py`` true rather than aspirational:
+    every message every service publishes anywhere in the suite is checked
+    against the schema the dashboard is tested against.
+    """
+    fake_mqtt.CONTRACT_VIOLATIONS.clear()
+    fake_mqtt.CONTRACT_CHECK["enabled"] = request.node.get_closest_marker("no_contract") is None
+    yield
+    violations = list(fake_mqtt.CONTRACT_VIOLATIONS)
+    fake_mqtt.CONTRACT_VIOLATIONS.clear()
+    fake_mqtt.CONTRACT_CHECK["enabled"] = True
+    assert not violations, "payloads broke the wire contract:\n" + "\n".join(violations)
 
 
 @pytest.fixture

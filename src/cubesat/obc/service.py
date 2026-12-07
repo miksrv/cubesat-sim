@@ -25,7 +25,9 @@ from __future__ import annotations
 
 import threading
 import time
+import uuid
 from collections.abc import Callable
+from dataclasses import replace
 from typing import Any
 
 from cubesat.common import config
@@ -33,7 +35,12 @@ from cubesat.common import profiles as profiles_module
 from cubesat.common.profiles import ProfileConfig
 from cubesat.common.service import Service
 from cubesat.common.states import EndReason, MissionMode, MissionState, Persistence, Profile
-from cubesat.common.topics import TOPICS
+from cubesat.common.topics import (
+    RESULT_ACCEPTED,
+    RESULT_DONE,
+    RESULT_REFUSED,
+    TOPICS,
+)
 from cubesat.hal import i2c
 from cubesat.obc import commands, deploy, mission_machine, power_policy
 from cubesat.obc import resume as resume_rule
@@ -211,29 +218,68 @@ class ObcService(Service):
             # PAYLOAD's and COMMS' commands share this topic. Not ours, not a
             # problem — see commands.py.
             return
+        if command.request_id is None:
+            # A command with no id — from the radio, or a bare mosquitto_pub —
+            # gets one here, so the two answers a relayed command produces
+            # (OBC's ``accepted``, then HOSTD's outcome) can still be told to
+            # belong together by whoever is watching cubesat/command/result.
+            command = replace(command, request_id=f"obc-{uuid.uuid4().hex[:8]}")
         self.log.info("command %s (request_id=%s)", command.name, command.request_id)
         if command.name == commands.SET_PROFILE:
             self._set_profile(command)
         elif command.name == commands.SAFE_MODE:
-            self._enter_safe("ground command", latch=True)
+            self._ground_safe(command)
         elif command.name == commands.RESTART_SERVICE:
             self._restart_service(command)
         elif command.name == commands.REBOOT:
             self._reboot(command)
         else:
-            self._recover()
+            self._ground_recover(command)
+
+    def _answer(self, command: commands.Command, status: str, message: str) -> None:
+        self.report(command.name, command.request_id, status, message)
 
     def _set_profile(self, command: commands.Command) -> None:
         request = commands.profile_request(command)
         if request is None:
             self.log.error("set_profile without a usable profile name: %r", command.params)
+            self._answer(command, RESULT_REFUSED, "set_profile needs a profile name")
             return
-        self.profile_machine.request(
+        sent = self.profile_machine.request(
             request.profile,
             ttl_minutes=request.ttl_minutes,
             mission_label=request.mission_label,
             request_id=command.request_id,
         )
+        if not sent:
+            self._answer(
+                command, RESULT_REFUSED, self.profile_machine.refusal or "profile refused"
+            )
+            return
+        self._answer(
+            command, RESULT_ACCEPTED, f"asking HOSTD for {str(request.profile).upper()}"
+        )
+
+    def _ground_safe(self, command: commands.Command) -> None:
+        before = self.mission.state
+        if self._enter_safe("ground command", latch=True):
+            self._answer(
+                command, RESULT_DONE, f"mission state {before.value} → {self.mission.state.value}"
+            )
+        elif before is MissionState.SAFE:
+            # What was asked for already holds, and the latch is now set too.
+            self._answer(command, RESULT_DONE, "already in SAFE; latched until recover")
+        else:
+            self._answer(command, RESULT_REFUSED, f"SAFE is not reachable from {before.value}")
+
+    def _ground_recover(self, command: commands.Command) -> None:
+        before = self.mission.state
+        if self._recover():
+            self._answer(
+                command, RESULT_DONE, f"mission state {before.value} → {self.mission.state.value}"
+            )
+        else:
+            self._answer(command, RESULT_REFUSED, f"nothing to recover from in {before.value}")
 
     def _restart_service(self, command: commands.Command) -> None:
         """Relay a restart to HOSTD, which owns both the privilege and the fence.
@@ -260,6 +306,7 @@ class ObcService(Service):
         request = commands.restart_request(command)
         if request is None:
             self.log.error("restart_service without a service name: %r", command.params)
+            self._answer(command, RESULT_REFUSED, "restart_service needs a service name")
             return
         self.health.expect_restart(request.service)
         self.log.info(
@@ -272,6 +319,7 @@ class ObcService(Service):
             request_id=command.request_id,
             params={"service": request.service},
         )
+        self._answer(command, RESULT_ACCEPTED, f"asking HOSTD to restart {request.service}")
 
     def _reboot(self, command: commands.Command) -> None:
         """Ask HOSTD to restart the host, ``REBOOT_DELAY_SEC`` from now.
@@ -286,6 +334,7 @@ class ObcService(Service):
         """
         if self._reboot_timer is not None:
             self.log.info("reboot already pending; ignoring a second request")
+            self._answer(command, RESULT_REFUSED, "a reboot is already pending")
             return
         self.log.warning(
             "reboot requested (request_id=%s); asking HOSTD in %.0fs",
@@ -296,6 +345,9 @@ class ObcService(Service):
         timer.daemon = True
         self._reboot_timer = timer
         timer.start()
+        self._answer(
+            command, RESULT_ACCEPTED, f"rebooting in {REBOOT_DELAY_SEC:.0f} s; back in GROUND"
+        )
 
     def _relay_reboot(self, request_id: str | None) -> None:
         self.log.warning("relaying reboot to HOSTD")
@@ -659,20 +711,23 @@ class ObcService(Service):
 
     # ── descent and recovery ────────────────────────────────────────────────
 
-    def _enter_safe(self, reason: str, *, latch: bool) -> None:
-        if self.mission.fire(mission_machine.ENTER_SAFE):
+    def _enter_safe(self, reason: str, *, latch: bool) -> bool:
+        entered = self.mission.fire(mission_machine.ENTER_SAFE)
+        if entered:
             self.log.warning("entering SAFE: %s", reason)
         # Latch even if the transition was refused (we may already be in SAFE
         # for a milder reason): the fault is real either way, and forgetting it
         # is how a charging battery quietly clears a lost subsystem.
         self._fault_latched = self._fault_latched or latch
+        return entered
 
-    def _recover(self, *, automatic: bool = False) -> None:
+    def _recover(self, *, automatic: bool = False) -> bool:
+        """Climb back out of a descent. Returns whether the state moved."""
         if automatic and self._fault_latched:
             # The battery is fine, but what put us here was not the battery. A
             # ground `recover` is the only thing that clears that.
             self.log.info("power recovery withheld: SAFE is latched by a fault")
-            return
+            return False
         self._fault_latched = False
         spec = self.profile_machine.spec
         if spec is not None and spec.mission is not MissionMode.ACTIVE:
@@ -681,9 +736,8 @@ class ObcService(Service):
             # STANDBY — NOMINAL there would claim subsystems the profile has
             # stopped (bench-found 2026-08-28 in the old idle HOSTED profile,
             # the first `recover` ever sent to the hardware).
-            self.mission.fire(mission_machine.STAND_DOWN)
-            return
-        self.mission.fire(mission_machine.RECOVER)
+            return self.mission.fire(mission_machine.STAND_DOWN)
+        return self.mission.fire(mission_machine.RECOVER)
 
     def _enter_critical(self) -> None:
         if not self.mission.fire(mission_machine.ENTER_CRITICAL):

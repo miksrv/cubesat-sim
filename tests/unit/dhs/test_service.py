@@ -966,6 +966,9 @@ def test_the_status_says_what_the_delete_took_and_which_request_asked(dhs):
     assert result["error"] is None
     assert (result["mission_id"], result["request_id"]) == (mission_id, "req_042")
     assert (result["rows"], result["photos"], result["bytes_reclaimed"]) == (1, 1, 100)
+    answer = client.last(TOPICS["command_result"])
+    assert (answer["request_id"], answer["status"]) == ("req_042", "done")
+    assert answer["message"] == f"mission {mission_id} deleted: 1 rows, 1 photos"
 
 
 def test_a_delete_is_refused_while_the_access_point_is_up(dhs):
@@ -981,6 +984,7 @@ def test_a_delete_is_refused_while_the_access_point_is_up(dhs):
     result = last_delete(client)
     assert result["ok"] is False
     assert "access point" in result["error"]
+    assert client.last(TOPICS["command_result"])["status"] == "refused"
 
 
 @pytest.mark.parametrize("network", [None, "unknown"])
@@ -1136,6 +1140,7 @@ def test_a_delete_that_fails_mid_statement_is_reported_rather_than_raised(dhs, m
     delete(client, mission_id)
 
     assert "could not be deleted" in last_delete(client)["error"]
+    assert client.last(TOPICS["command_result"])["status"] == "failed"
     assert [row["id"] for row in missions_in(config.DB_PATH)] == [mission_id]
 
 

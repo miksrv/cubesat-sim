@@ -11,7 +11,7 @@ never the dangerous direction: a gate that refused to stop a running series in
 
 **A mission photographs itself, on a cadence.** There is no ``start_timelapse``
 command and no interval on the wire: while a mission is open, frames are taken
-every ``photos.mission_interval_sec`` (300 by default), and they stop when the
+every ``photos.mission_interval_sec`` (30 by default), and they stop when the
 mission does. Decided 2026-09-01, and the reasoning is the use case rather than
 tidiness — a recorded mission is a trip, a trip wants pictures along the way,
 and nobody was ever going to remember to send a command before walking out of
@@ -281,6 +281,9 @@ class CameraController:
         #: just used.
         self._idle_timer: threading.Timer | None = None
         self._idle_generation = 0
+        #: Whether live video is running. While it is, the idle close stands
+        #: down: a viewer is a use, continuously.
+        self._streaming = False
 
     def probe(self) -> bool:
         """Whether the camera answers, and PAYLOAD's only way of asking.
@@ -515,13 +518,51 @@ class CameraController:
         close the sensor immediately after the capture that wanted it warm.
         """
         with self._capture_lock:
-            if generation != self._idle_generation:
+            if generation != self._idle_generation or self._streaming:
                 return
             self._camera.close()
             self.log.info(
                 "camera closed after %.0fs idle; the next capture re-opens it",
                 config.CAMERA_IDLE_CLOSE_SEC,
             )
+
+    # ── live video ──────────────────────────────────────────────────────────
+
+    @property
+    def streaming(self) -> bool:
+        return self._streaming
+
+    def start_stream(self, on_frame: Callable[[bytes], None]) -> None:
+        """Run the encoder into ``on_frame`` until ``stop_stream``.
+
+        Under the capture lock, so a still and a stream switch never interleave
+        on the one handle. A still taken while streaming goes through
+        ``capture`` as usual; the driver pauses the stream for it.
+        """
+        with self._capture_lock:
+            if self._streaming:
+                return
+            try:
+                self._camera.start_stream(on_frame)
+            except Exception:
+                # Whatever the driver managed to open before it failed is given
+                # back on the usual schedule rather than left running.
+                self._arm_idle_close()
+                raise
+            self._streaming = True
+            self.log.info("live video started")
+
+    def stop_stream(self) -> None:
+        """Stop the encoder and let the idle close give the sensor back."""
+        with self._capture_lock:
+            if not self._streaming:
+                return
+            self._streaming = False
+            try:
+                self._camera.stop_stream()
+            finally:
+                self._arm_idle_close()
+            self.log.info("live video stopped")
 
     # ── the mission's own photography ───────────────────────────────────────
 
@@ -659,8 +700,9 @@ class CameraController:
     # ── shutdown ────────────────────────────────────────────────────────────
 
     def close(self) -> None:
-        """Stop the frame thread and give the camera back, in that order."""
+        """Stop the frame thread and the stream, and give the camera back."""
         self.stop_mission_photos()
+        self._streaming = False
         if self._idle_timer is not None:
             self._idle_timer.cancel()
             self._idle_timer = None

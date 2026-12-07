@@ -99,9 +99,9 @@ load-bearing — HOSTD leaves the radio alone when the network spec has not chan
 `MAINTENANCE` from a `GROUND` that fell back to its access point keeps the access point, and the
 laptop on it, up.
 
-**`GROUND` joins a saved network, or becomes one.** HOSTD brings the Wi-Fi up as a client and waits
-up to `fallback_after_sec` (60 s) for NetworkManager to join any network it remembers. If none
-answers — the satellite was switched on somewhere new — it raises its own access point, the
+**`GROUND` joins a saved network, or becomes one.** HOSTD brings the Wi-Fi up as a client and, unless it
+is already joined, raises every Wi-Fi connection NetworkManager has saved, by name, one after another,
+the whole list `fallback_attempts` (2) times at up to 30 s each. If none of them will have it — the satellite was switched on somewhere new — it raises its own access point, the
 NetworkManager connection named by `network.fallback` (`cubesat-ap`, created once by
 `scripts/install.sh`), and `host_status.network.fallback` says that is why the mode is `ap`. The
 choice is made once per apply and never revisited: one Wi-Fi radio cannot look for the home network
@@ -507,8 +507,8 @@ camera), `err=nospace`, `err=camera`, one word each from `payload/camera.py`, be
 may not contain a space and PAYLOAD's sentence cannot travel. Nothing published in the ten seconds
 is `err=noreply` with **no `ok=`** — silence is COMMS' own observation and worth reporting, while
 `ok=0` would be a verdict on a capture it never saw. A mission's own frames are excluded by `kind`:
-a mission photographs itself every 300 s against a ten-second window, so without that filter roughly
-one `!photo` in thirty would be answered with somebody else's picture.
+a mission photographs itself every 30 s against a ten-second window, so without that filter roughly
+one `!photo` in three would be answered with somebody else's picture.
 
 **Replies cost airtime, so they are budgeted.** *Amended 2026-09-03, because the old budget was
 made out of losing things:* it was one pending slot, so a second command inside ten seconds erased
@@ -594,7 +594,7 @@ profiles:
     network:
       mode:             client          # client | ap | off
       fallback:         cubesat-ap      # no saved network joined → raise this AP
-      fallback_after_sec: 60
+      fallback_attempts: 2
       advertise_mdns:   true            # answer cubesat.local
     services:           [adcs, payload, dhs, comms]
     dashboard:          true
@@ -1019,7 +1019,7 @@ would be stamped from the epoch of the last boot.
 - ~~**`FLIGHT` timelapse.**~~ **Answered 2026-09-01: a mission photographs itself, and there is no
   timelapse.** Photos on a walk are the point of taking the satellite on one, so they are not an
   opt-in parameter and not a command: while a mission is open, a frame is taken every
-  `photos.mission_interval_sec` (300 s) and filed under it. The ground-commanded timelapse — an
+  `photos.mission_interval_sec` (30 s since 2026-12-06, 300 s before) and filed under it. The ground-commanded timelapse — an
   interval somebody had to choose, on a verb that had to survive a radio link — was removed: the
   automatic series was the only use it had.
 - ~~**The remote ground-station API.**~~ **Answered 2026-08-25: nothing beyond LoRa and the local

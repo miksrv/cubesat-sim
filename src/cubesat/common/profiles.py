@@ -45,7 +45,7 @@ class NetworkSpec:
     connection: str | None = None
     advertise_mdns: bool = False
     #: In ``mode: client``, the access point to raise when no saved network
-    #: has connected within ``fallback_after_sec`` (2026-12-04).
+    #: could be joined in ``fallback_attempts`` rounds (2026-12-04).
     #:
     #: The case is the satellite carried somewhere new: switched on at a
     #: school, a park, a friend's house, where none of the networks
@@ -62,7 +62,10 @@ class NetworkSpec:
     #: an access point somebody then has to go and find. Applying the profile
     #: again — or rebooting — is the retry.
     fallback: str | None = None
-    fallback_after_sec: float = 60.0
+    #: How many times every saved network is tried, by name, before the
+    #: fallback is raised (2026-12-06). Replaced ``fallback_after_sec``, a
+    #: passive wait on NetworkManager's own autoconnect.
+    fallback_attempts: int = 2
 
 
 @dataclass(frozen=True)
@@ -113,6 +116,11 @@ class ProfileSpec:
     downlink: DownlinkSpec
     power: PowerSpec
     ttl_minutes: int | None = None
+    #: Whether PAYLOAD may stream the camera to the dashboard (2026-12-06).
+    #: Its own key rather than implied by ``dashboard``: a viewer is not a
+    #: camera, and a profile that serves a page should not thereby run the
+    #: sensor and the encoder for anybody who opens it.
+    live_video: bool = False
 
     @property
     def records(self) -> bool:
@@ -143,10 +151,10 @@ class ProfileConfig:
         return self.profiles[key]
 
 
-def _seconds(name: str, value: Any) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise ProfileError(f"profile {name}: fallback_after_sec must be a number")
-    return float(value)
+def _attempts(name: str, value: Any) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ProfileError(f"profile {name}: fallback_attempts must be a whole number")
+    return value
 
 
 def _spec(name: str, raw: dict[str, Any]) -> ProfileSpec:
@@ -163,14 +171,18 @@ def _spec(name: str, raw: dict[str, Any]) -> ProfileSpec:
     net_raw = need("network")
     # Parsed outside the try below: ProfileError is a ValueError, and inside it
     # this message would be relabelled as a bad network mode.
-    fallback_after_sec = _seconds(name, net_raw.get("fallback_after_sec", 60.0))
+    if "fallback_after_sec" in net_raw:
+        # Refused rather than ignored: a wait that no longer happens would read
+        # as a knob that still works.
+        raise ProfileError(f"profile {name}: fallback_after_sec is replaced by fallback_attempts")
+    fallback_attempts = _attempts(name, net_raw.get("fallback_attempts", 2))
     try:
         network = NetworkSpec(
             mode=NetworkMode(net_raw.get("mode", "off")),
             connection=net_raw.get("connection"),
             advertise_mdns=bool(net_raw.get("advertise_mdns", False)),
             fallback=net_raw.get("fallback"),
-            fallback_after_sec=fallback_after_sec,
+            fallback_attempts=fallback_attempts,
         )
     except ValueError as exc:
         raise ProfileError(f"profile {name}: bad network mode {net_raw.get('mode')!r}") from exc
@@ -185,8 +197,8 @@ def _spec(name: str, raw: dict[str, Any]) -> ProfileSpec:
             raise ProfileError(f"profile {name}: network fallback applies only to mode 'client'")
         if not isinstance(network.fallback, str) or not network.fallback:
             raise ProfileError(f"profile {name}: network fallback must name a connection")
-    if network.fallback_after_sec <= 0:
-        raise ProfileError(f"profile {name}: fallback_after_sec must be positive")
+    if network.fallback_attempts < 1:
+        raise ProfileError(f"profile {name}: fallback_attempts must be at least 1")
 
     services = tuple(need("services"))
     unknown = set(services) - KNOWN_SERVICES
@@ -214,6 +226,15 @@ def _spec(name: str, raw: dict[str, Any]) -> ProfileSpec:
         if ttl <= 0:
             raise ProfileError(f"profile {name}: ttl_minutes must be positive or null")
 
+    live_video = raw.get("live_video", False)
+    if not isinstance(live_video, bool):
+        raise ProfileError(f"profile {name}: live_video must be true or false")
+    dashboard = bool(raw.get("dashboard", False))
+    if live_video and not dashboard:
+        # Nothing would serve it: the stream reaches a browser only through
+        # DASHBOARD, and a lever with nothing on the other end is a lie.
+        raise ProfileError(f"profile {name}: live_video requires dashboard: true")
+
     # A profile that runs no mission cannot meaningfully record or serve a
     # dashboard; catching it here beats debugging an empty database later.
     if mission is not MissionMode.ACTIVE and persistence is not Persistence.NONE:
@@ -224,7 +245,7 @@ def _spec(name: str, raw: dict[str, Any]) -> ProfileSpec:
         mission=mission,
         network=network,
         services=services,
-        dashboard=bool(raw.get("dashboard", False)),
+        dashboard=dashboard,
         persistence=persistence,
         downlink=DownlinkSpec(
             lora=bool(down_raw.get("lora", False)),
@@ -235,6 +256,7 @@ def _spec(name: str, raw: dict[str, Any]) -> ProfileSpec:
         ),
         power=PowerSpec(governor=governor, cadence_scale=scale),
         ttl_minutes=ttl,
+        live_video=live_video,
     )
 
 

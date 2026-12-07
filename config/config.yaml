@@ -216,7 +216,8 @@ photos:
   # recorded mission is a trip, a trip wants pictures along the way, and nobody
   # was going to remember to ask for them before walking out of the house. So
   # frames are taken on this cadence for as long as a mission is open, and they
-  # stop when it closes. On foot, 300 s is a frame every few hundred metres.
+  # stop when it closes. On foot, 30 s is a frame every forty metres or so
+  # (300 s until 2026-12-06, which left a walk with a handful of pictures).
   #
   # Two things it costs, both worth knowing before lowering it. Each frame is a
   # few hundred kilobytes on the card, and the card is what wears out. And with
@@ -224,7 +225,7 @@ photos:
   # is reopened for it. Whether Picamera2's auto-exposure has converged by then
   # was bench check V11, and it was settled on 2026-09-01 — see the note at
   # camera.idle_close_sec: it does, and a cold frame costs latency, not quality.
-  mission_interval_sec: 300
+  mission_interval_sec: 30
 
 camera:
   resolution: [1920, 1080]   # still capture size, [width, height]
@@ -236,14 +237,35 @@ camera:
   # than this keeps the camera warm; a slower one lets it cool between frames,
   # which is the right trade at the intervals where reopening is cheap relative
   # to the wait — and photos.mission_interval_sec is deliberately slower, so a
-  # mission's frames are cold captures by design. 0 keeps the camera open
+  # mission's frames are cold captures by design. Lowered from 60 to 20 on
+  # 2026-12-06 with the interval (300 → 30 s): at 60 the sensor and the ISP
+  # would never have closed for a whole trip; at 20 they run about one second
+  # of every thirty. 0 keeps the camera open
   # forever, as before.
   # Bench-verified 2026-09-01 (ROADMAP V11, now settled): a cold capture and a
   # warm one of the same indoor scene, 5 s apart, came out identical — luma
   # mean 94.2 vs 94.6, same RGB means, same 5th/95th percentiles — with the
   # cold frame published 0.97 s after the command and the warm one 0.21 s. So
   # AE/AWB converge within the reopen, and no settle delay is needed here.
-  idle_close_sec: 60.0
+  idle_close_sec: 20.0
+
+# Live video in the browser (2026-12-06). PAYLOAD owns the camera, so PAYLOAD
+# encodes the stream (MJPEG, on the Pi's hardware encoder) and serves it on
+# localhost only; DASHBOARD proxies it as /api/video. Nothing is written to the
+# card and nothing goes over MQTT or the radio. Permitted only where a profile
+# says live_video: true (GROUND) and only in NOMINAL.
+#
+# It runs only while somebody is watching: the last viewer leaving stops the
+# encoder and arms camera.idle_close_sec as after a photo, and every viewer is
+# cut off after max_session_sec so a forgotten tab cannot keep the camera and the
+# SoC busy all evening. Measured on the satellite on 2026-12-06: 640x480 at 15
+# fps is ~11 kB a frame (~1.4 Mbit/s), and a still taken mid-stream costs 0.7 s.
+video:
+  port: 8091                 # 127.0.0.1 only; DASHBOARD is the way in
+  size: [640, 480]
+  fps: 15
+  max_session_sec: 300
+  max_viewers: 3
 
 science:
   # SEN0501 board revision: v1 (LTR390) or v3 (S12DS). Unset means the UV index

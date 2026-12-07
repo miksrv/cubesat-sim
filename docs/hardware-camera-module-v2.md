@@ -83,6 +83,23 @@ mosquitto_pub -t cubesat/command -m '{"command": "take_photo", "request_id": "re
 ```
 (Accepted only while the mission state permits the camera — `NOMINAL`, per `CAMERA_ALLOWED_STATES` in `src/cubesat/common/states.py` — and only above the `photos.min_free_mb` floor. A refusal is published on the same topic with the reason, so nothing waits for a photo that will never come.)
 
+## Live video (2026-12-06)
+
+PAYLOAD can stream the camera to the dashboard in `GROUND` (`src/cubesat/payload/live.py`; the
+README's *Live video* section has the rules). What the bench showed, all on the assembled satellite:
+
+- **The stream:** `create_video_configuration` at 640 × 480, `FrameRate` 15, into Picamera2's
+  `MJPEGEncoder` (the hardware JPEG block) and a `FileOutput`. 15.1 fps achieved, ~11 kB a frame,
+  1.36 Mbit/s. `FileOutput` hands the sink exactly one JPEG per `write`, which the driver relies on.
+- **A still mid-stream:** stop the encoder, switch to the still configuration, capture, switch back:
+  0.68 s, and the stream resumes into the same consumer. The still is the full `camera.resolution`.
+- **Heat over a full 300 s session:** the SoC read 47.2–48.7 °C throughout against 47.7 °C before,
+  no throttling. The sensor itself is a video part; running it for minutes is its normal duty.
+- **Permissions:** the camera opens only for a process in the `video` group. A bench script run as
+  `sudo -u cubesat` sees **no camera at all** (`IndexError` from `global_camera_info()`), because
+  `sudo` does not add the unit's `SupplementaryGroups=`. Run it as an operator who is in `video`,
+  and stop nothing first: PAYLOAD holds the camera only while it is in use.
+
 ## Further reading
 
 - [Raspberry Pi Documentation — Camera](https://www.raspberrypi.com/documentation/accessories/camera.html#camera-module-2) — full specs and variant comparison

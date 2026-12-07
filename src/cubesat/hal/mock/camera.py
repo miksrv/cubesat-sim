@@ -9,7 +9,9 @@ plausible photograph — the point is that it is a valid image file.
 from __future__ import annotations
 
 import base64
+import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 from cubesat.hal.interfaces import Photo
@@ -28,7 +30,15 @@ _ONE_PIXEL_JPEG = base64.b64decode(
 )
 
 
+#: How often the mock stream emits its one-pixel frame. Slow on purpose: it is
+#: there so a browser on a laptop sees the stream run, not to load the machine.
+MOCK_FRAME_INTERVAL_SEC = 0.2
+
+
 class MockCamera:
+    def __init__(self) -> None:
+        self._stream_stop: threading.Event | None = None
+
     def probe(self) -> bool:
         return True
 
@@ -37,5 +47,23 @@ class MockCamera:
         path.write_bytes(_ONE_PIXEL_JPEG)
         return Photo(path=path, width=1, height=1, taken_at=time.time())
 
+    def start_stream(self, on_frame: Callable[[bytes], None]) -> None:
+        """A thread emitting the same valid JPEG, like an encoder would."""
+        self.stop_stream()
+        stop = threading.Event()
+        self._stream_stop = stop
+
+        def run() -> None:
+            while not stop.is_set():
+                on_frame(_ONE_PIXEL_JPEG)
+                stop.wait(MOCK_FRAME_INTERVAL_SEC)
+
+        threading.Thread(target=run, name="mock-camera-stream", daemon=True).start()
+
+    def stop_stream(self) -> None:
+        if self._stream_stop is not None:
+            self._stream_stop.set()
+            self._stream_stop = None
+
     def close(self) -> None:
-        return None
+        self.stop_stream()

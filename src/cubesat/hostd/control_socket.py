@@ -1,4 +1,5 @@
-"""The break-glass channel: a root-owned Unix socket at ``/run/cubesat/hostd.sock``.
+"""The break-glass channel: a root-owned Unix socket at
+``/run/cubesat-hostd/hostd.sock``.
 
 Every normal path into HOSTD runs through the broker, which means every normal
 path stops working when the broker does — and "the broker is down" is exactly
@@ -11,11 +12,12 @@ decoded object to the same ``handle`` callable the MQTT subscription does, so an
 action refused over MQTT is refused here in the same words. The only thing this
 module knows about HOSTD is that it takes a dict and returns one.
 
-Permissions are 0600 and the socket lives in ``/run/cubesat``, so reaching it
-already means being root. That is not a weakness of the design: root can run
-``systemctl`` directly anyway. What this buys is doing it *through* HOSTD, so
-the action is logged, allowlisted, and reflected on ``host_status`` like any
-other.
+Permissions are 0600 and the socket lives in ``/run/cubesat-hostd``, a root-only
+directory, so reaching it already means being root — and no unprivileged process
+can have planted anything at the path first. That is not a weakness of the
+design: root can run ``systemctl`` directly anyway. What this buys is doing it
+*through* HOSTD, so the action is logged, allowlisted, and reflected on
+``host_status`` like any other.
 """
 
 from __future__ import annotations

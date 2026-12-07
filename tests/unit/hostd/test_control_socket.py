@@ -71,9 +71,9 @@ def converse(path, *lines, expected=None):
 
 def test_an_action_object_reaches_the_same_handler_mqtt_uses(channel):
     server, handler = channel
-    replies = converse(server.path, json.dumps({"action": "apply_profile", "profile": "EXPO"}))
-    assert handler.actions == [{"action": "apply_profile", "profile": "EXPO"}]
-    assert replies == [{"ok": True, "profile": "EXPO"}]
+    replies = converse(server.path, json.dumps({"action": "apply_profile", "profile": "GROUND"}))
+    assert handler.actions == [{"action": "apply_profile", "profile": "GROUND"}]
+    assert replies == [{"ok": True, "profile": "GROUND"}]
 
 
 def test_several_actions_can_share_one_connection(channel):

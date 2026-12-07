@@ -12,7 +12,7 @@ from cubesat.hostd.service import HostdService
 def main() -> None:
     setup_logging("hostd")
     try:
-        service = HostdService()
+        service = HostdService(worker=True)
     except PrivilegeError as exc:
         # A clear message and a non-zero exit, rather than a service that comes
         # up, fails every systemctl call it makes, and reports profiles as

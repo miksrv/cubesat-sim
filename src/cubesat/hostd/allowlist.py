@@ -4,10 +4,13 @@ HOSTD is the only privileged process in the project, and the allowlist is the
 whole reason that is acceptable: a typo in ``profiles.yaml`` can then fail to
 start a unit, but it cannot take down ``sshd``. Two rules do the work.
 
-**The permitted set is closed.** It is built once, from the four mission
-services' template instances, the dashboard, the units HOSTD owns outright, and
-exactly the units ``external_units`` names — nothing computed later, nothing
-inferred from a command. Anything else is refused before a process is spawned.
+**The permitted set is closed.** It is the four mission services' template
+instances, the dashboard and the units HOSTD owns outright — a constant, nothing
+read from a file, nothing inferred from a command. Anything else is refused
+before a process is spawned. Until 2026-12-04 a registry in ``profiles.yaml``
+(``external_units``) widened it with the unrelated services the Pi used to host;
+the Pi hosts nothing but the satellite now, and the set no longer depends on any
+configuration at all.
 
 That makes this file the whole inventory of what root can ``systemctl`` in this
 project, which is the second job the allowlist does: a safety property that
@@ -16,7 +19,7 @@ here too, even though ``network.py`` names it in a constant no profile can
 redirect — it is a unit root touches, so it is listed where someone auditing
 this file will see it.
 
-**Four units are denied outright.** ``cubesat@obc``, ``cubesat-hostd`` and
+**Six units are denied outright.** ``cubesat@obc``, ``cubesat-hostd`` and
 ``mosquitto`` are the branch HOSTD is sitting on: OBC is the only thing that
 decides anything, HOSTD is the only thing that acts, and every control path in
 this design runs through the broker. Stopping any of them strands the satellite
@@ -29,19 +32,19 @@ bites is ``FLIGHT``, which has neither Wi-Fi nor SSH to fix it from. Nothing in
 ``profiles.yaml`` names it today, but "nobody wrote it down" is a convention,
 and this line is what makes it a property.
 
+``ssh`` is denied for the person rather than for the design. ``FLIGHT`` makes
+the satellite unreachable over SSH by taking the Wi-Fi down, never by stopping
+the daemon: a radio that comes back — the TTL, ``profile ground``, a reboot —
+must find SSH already listening, because that is how a human gets in to see
+what went wrong.
+
 The deny is checked independently of how the permitted set was built, so a
-future profile that names one of them changes nothing.
+future edit that names one of them changes nothing.
 """
 
 from __future__ import annotations
 
-import logging
-import re
-from collections.abc import Iterable
-
-from cubesat.common.profiles import KNOWN_SERVICES, ProfileConfig
-
-logger = logging.getLogger("hostd.allowlist")
+from cubesat.common.profiles import KNOWN_SERVICES
 
 #: The separate units, outside the ``cubesat@`` template.
 DASHBOARD_UNIT = "cubesat-dashboard.service"
@@ -64,20 +67,12 @@ DENIED_UNITS = frozenset(
         # Not ours, and denied for what it carries rather than for what it is:
         # every network mode goes through nmcli, so this is the way back.
         "NetworkManager.service",
+        # The way a human gets back in once the radio is up again. Both names:
+        # Debian's unit is ssh.service and sshd.service is its alias.
+        "ssh.service",
+        "sshd.service",
     }
 )
-
-#: Units belonging to this repository. ``external_units`` is the registry of
-#: things the project does *not* own, so a name matching this pattern there is a
-#: mistake — and the one mistake that could reach ``cubesat@eps``, which is
-#: always-on and outside profile control.
-_OURS = re.compile(r"^cubesat[@-].*\.service$")
-
-
-def _ours(unit: str) -> bool:
-    """Whether ``unit`` is this project's business rather than a foreign one."""
-    return bool(_OURS.match(unit)) or unit in HOSTD_OWNED
-
 
 class Refused(Exception):
     """A unit outside the allowlist was asked for. No process was started."""
@@ -96,41 +91,13 @@ MISSION_UNITS = frozenset(unit_for(service) for service in KNOWN_SERVICES)
 class Allowlist:
     """The closed set of units HOSTD may start, stop or interrogate."""
 
-    def __init__(self, external_units: Iterable[str] = ()) -> None:
-        external = set()
-        for unit in external_units:
-            if _ours(unit):
-                # Refused at construction rather than at use: external_units is
-                # for units this repo does not own, and letting one name
-                # cubesat@eps.service would hand a config file the power to stop
-                # the only source of battery telemetry. Avahi is excluded for the
-                # same reason in the other direction — it is HOSTD's lever, not
-                # a profile's unit.
-                logger.error(
-                    "ignoring external unit %s: external_units may only name foreign units", unit
-                )
-                continue
-            if unit in DENIED_UNITS:
-                # Subtracted from the permitted set below in any case. Logged
-                # here as well because the alternative is a registry entry that
-                # does nothing and says nothing about why.
-                logger.error(
-                    "ignoring external unit %s: HOSTD may never touch it — see DENIED_UNITS", unit
-                )
-                continue
-            external.add(unit)
+    def __init__(self) -> None:
         #: Everything root may ``systemctl`` in this project.
-        self._permitted = (
-            MISSION_UNITS | {DASHBOARD_UNIT} | HOSTD_OWNED | external
-        ) - DENIED_UNITS
+        self._permitted = (MISSION_UNITS | {DASHBOARD_UNIT} | HOSTD_OWNED) - DENIED_UNITS
         #: The subset a profile starts and stops. HOSTD's own units are managed
         #: by the module that owns them, and must not be swept up by "stop
         #: everything this profile did not ask for".
         self._profile_units = self._permitted - HOSTD_OWNED
-
-    @classmethod
-    def from_profiles(cls, profiles: ProfileConfig) -> Allowlist:
-        return cls(profiles.unit_allowlist)
 
     @property
     def permitted(self) -> frozenset[str]:
@@ -144,8 +111,8 @@ class Allowlist:
 
     def permits(self, unit: str) -> bool:
         # The deny is re-checked here, and not only subtracted when the set was
-        # built, so that neither a future edit to the construction above nor a
-        # profile that names one of the three can widen this.
+        # built, so that no future edit to the construction above can widen
+        # this.
         if unit in DENIED_UNITS:
             return False
         return unit in self._permitted

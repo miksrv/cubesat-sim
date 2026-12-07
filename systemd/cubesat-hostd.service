@@ -25,8 +25,10 @@ RestartSec=5
 # shared directories — and their contents — to root:root, after which every
 # unprivileged service lost write access to the database, the photo tree, its
 # own log and the I2C lock. config/tmpfiles.d/cubesat.conf creates them once,
-# owned by cubesat; root writes there regardless of who owns them, so this unit
-# gives up nothing by not declaring them.
+# owned by cubesat. HOSTD writes nothing in them any more: its own files live in
+# /var/lib/cubesat-hostd and /run/cubesat-hostd, root-only (also from tmpfiles),
+# because a directory cubesat can write is one where it could plant a symlink
+# for root to follow. It logs to the journal only, for the same reason.
 
 [Install]
 WantedBy=multi-user.target

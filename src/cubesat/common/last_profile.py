@@ -22,7 +22,9 @@ always JSON.
 
 from __future__ import annotations
 
+import contextlib
 import json
+import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -48,6 +50,13 @@ class PreviousRun:
     #: How many resumes have been taken in a row without a session living long
     #: enough to count as a flight. The boot-loop fence.
     resume_count: int = 0
+    #: How the run ended, when it ended on purpose. ``"reboot"`` is the only
+    #: value written today (2026-12-04): a ``reboot`` from the ground is a
+    #: decision, not an interruption, and a ``FLIGHT`` that resumed itself after
+    #: one would be the satellite overruling the person who just asked for
+    #: ``GROUND``. Absent means what it always meant — nobody said, so the run
+    #: may have been cut short.
+    ended_by: str | None = None
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -56,6 +65,7 @@ class PreviousRun:
             "ttl_expires_at": self.ttl_expires_at,
             "mission_label": self.mission_label,
             "resume_count": self.resume_count,
+            "ended_by": self.ended_by,
         }
 
 
@@ -94,17 +104,46 @@ def parse(text: str) -> PreviousRun | None:
         ttl_expires_at=_number(raw.get("ttl_expires_at")),
         mission_label=_text(raw.get("mission_label")),
         resume_count=int(count) if isinstance(count, int) and not isinstance(count, bool) else 0,
+        ended_by=_text(raw.get("ended_by")),
     )
 
 
 def read(path: Path) -> PreviousRun | None:
-    """Read the file at ``path``. ``None`` if it is missing or unreadable."""
+    """Read the file at ``path``. ``None`` if it is missing or unreadable.
+
+    ``ValueError`` as well as ``OSError``: a card that corrupted the file into
+    bytes that are not UTF-8 raises ``UnicodeDecodeError``, and HOSTD reads this
+    in ``on_start`` — a reason to raise there is a HOSTD that crash-loops without
+    ever applying a profile, over a file that is only evidence.
+    """
     try:
         return parse(path.read_text())
-    except OSError:
+    except (OSError, ValueError):
         return None
 
 
 def write(path: Path, previous: PreviousRun) -> None:
-    """Write the file. Raises ``OSError``, which the caller reports and survives."""
-    path.write_text(json.dumps(previous.as_dict(), sort_keys=True) + "\n")
+    """Write the file atomically. Raises ``OSError``, which the caller reports.
+
+    A temporary file beside it, flushed to the card, then renamed over it: a
+    brownout mid-write — which is the very event this file exists to describe —
+    then leaves either the old record or the new one, never an empty file.
+    ``O_NOFOLLOW`` and ``O_EXCL`` on the temporary name refuse to write through
+    anything planted there; the directory is root-only, so nothing should be,
+    and this is what makes that a property rather than an assumption.
+    """
+    text = json.dumps(previous.as_dict(), sort_keys=True) + "\n"
+    temporary = path.with_name(f".{path.name}.tmp")
+    with contextlib.suppress(FileNotFoundError):
+        temporary.unlink()
+    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+    try:
+        with os.fdopen(fd, "w") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(temporary, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            temporary.unlink()
+        raise

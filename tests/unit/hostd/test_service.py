@@ -17,58 +17,101 @@ from cubesat.hostd.allowlist import DASHBOARD_UNIT, MDNS_UNIT, Refused, unit_for
 from cubesat.hostd.executor import ExecutorError
 from cubesat.hostd.service import HostdService
 from tests.unit.hostd.test_executor import ScriptedExecutor
-from tests.unit.hostd.test_network import AP_CONNECTION, SSID_QUERY
+from tests.unit.hostd.test_network import AP_CONNECTION, SSID_QUERY, FakeTime
 
 MISSION_UNITS = tuple(unit_for(service) for service in ("adcs", "comms", "dhs", "payload"))
-EXTERNAL_UNITS = ("starmap.service", "telegram-bot.service")
 
 #: Fixed wall clock, so a ten-hour TTL is an arithmetic assertion.
 NOW = 1_700_000_000.0
 
+#: This file's own profile document, not the shipped config/profiles.yaml: a
+#: test must not read a production config value (CLAUDE.md), and every number
+#: below is one a test asserts on.
+PROFILES = """
+default_profile: GROUND
+profiles:
+  GROUND:
+    mission: active
+    network:
+      mode: client
+      fallback: cubesat-ap
+      fallback_after_sec: 10
+      advertise_mdns: true
+    services: [adcs, payload, dhs, comms]
+    dashboard: true
+    persistence: none
+    downlink: { lora: true, beacon: false }
+    power: { governor: ondemand }
+    ttl_minutes: null
+  FLIGHT:
+    mission: active
+    network: { mode: "off" }
+    services: [adcs, payload, dhs, comms]
+    dashboard: false
+    persistence: mission_db
+    downlink: { lora: true }
+    power: { governor: powersave }
+    ttl_minutes: 600
+  MAINTENANCE:
+    mission: none
+    network:
+      mode: client
+      fallback: cubesat-ap
+      fallback_after_sec: 10
+      advertise_mdns: true
+    services: []
+    dashboard: false
+    persistence: none
+    downlink: { lora: false }
+    ttl_minutes: 240
+"""
 
-def profiles_yaml(path, external_units):
-    """A profile file identical to the real one but for its unit registry."""
-    text = config.PROFILES_FILE.read_text()
-    head, _, _ = text.partition("external_units:")
-    registry = "\n".join(f"  - unit: {unit}" for unit in external_units)
-    _, _, tail = text.partition("\nprofiles:")
-    path.write_text(f"{head}external_units:\n{registry}\n\nprofiles:{tail}")
-    return profiles.load(path)
+#: What makes GROUND fall back to its access point: the interface never says
+#: it joined anything.
+NO_NETWORK = ("nmcli", "-g", "GENERAL.STATE", "device", "show")
 
 
 @pytest.fixture(autouse=True)
 def last_profile(tmp_path, monkeypatch):
-    """Keep the informational file out of the shared test data directory.
+    """Keep HOSTD's two files out of the shared test directories.
 
-    OBC's own tests assert that nothing but HOSTD ever creates it, and a stray
-    file from here would fail them from the outside.
+    OBC's own tests assert that nothing but HOSTD ever creates them, and a
+    stray ``current-profile`` would make the next HOSTD built here believe it
+    is restarting within a boot.
     """
     path = tmp_path / "last-profile"
     monkeypatch.setattr(config, "LAST_PROFILE_FILE", path)
+    monkeypatch.setattr(config, "CURRENT_PROFILE_FILE", tmp_path / "current-profile")
     return path
 
 
 @pytest.fixture
-def build(service_factory, tmp_path):
+def profile_document(tmp_path):
+    path = tmp_path / "profiles.yaml"
+    path.write_text(PROFILES)
+    return profiles.load(path)
+
+
+@pytest.fixture
+def build(service_factory, profile_document):
     """Build HOSTD over a recording executor, optionally with units already up.
 
-    The default profile document pins the unit registry to ``EXTERNAL_UNITS``
-    rather than loading the shipped one: the registry in config/profiles.yaml
-    mirrors whatever host the satellite is deployed on, so its unit names are
-    deployment data — and a test that reads deployment data breaks the moment
-    the deployment legitimately changes (which it did, 2026-08-28).
+    The network module's clock and sleep are this test's own, so a fallback
+    wait is arithmetic rather than ten real seconds.
     """
 
-    def make(states=None, profile_config=None):
+    def make(states=None, profile_config=None, **kwargs):
         executor = ScriptedExecutor(states=states)
         service, client = service_factory(
             HostdService,
-            profiles=profile_config
-            or profiles_yaml(tmp_path / "profiles.yaml", EXTERNAL_UNITS),
+            profiles=profile_config or profile_document,
             executor=executor,
             socket_path=None,
-            clock=lambda: NOW,
+            **{"clock": lambda: NOW, **kwargs},
         )
+        time = FakeTime()
+        service._network._clock = time.clock
+        service._network._sleep = time.sleep
         return service, client, executor
 
     return make
@@ -123,21 +166,20 @@ def test_the_boot_applies_the_default_profile_and_never_the_previous_one(hostd, 
 
     assert "previous run left profile FLIGHT" in caplog.text
     assert "not restoring it" in caplog.text
-    # The file now describes this run, and the pre-2026-09-03 spelling it was
-    # written in — a bare profile name — was still read.
-    assert last_profile_file.read(config.LAST_PROFILE_FILE).profile == Profile.HOSTED.value
+    # The pre-2026-09-03 spelling — a bare profile name — was still read, and
+    # the file is left alone until OBC has weighed it (boot_settled): a second
+    # reset before then must still find the interrupted run. The tmpfs copy
+    # describes this run at once.
+    assert config.LAST_PROFILE_FILE.read_text() == "FLIGHT\n"
+    assert last_profile_file.read(config.CURRENT_PROFILE_FILE).profile == Profile.GROUND.value
     # What the interrupted run was doing is published rather than acted on: OBC
     # weighs it against a mains reading, and HOSTD keeps no opinion (W11).
     assert client.last(TOPICS["host_status"])["previous"]["profile"] == "FLIGHT"
     assert client.last(TOPICS["host_status"])["boot"] is True
     status = client.last(TOPICS["host_status"])
-    assert status["profile"] == status["profile_requested"] == Profile.HOSTED.value
-    # HOSTED runs the external services and, of the mission services, COMMS
-    # alone — the radio listens in every operational profile, so a satellite
-    # that rebooted away from home is still reachable over LoRa.
-    assert sorted(units_touched(executor, "start")) == sorted(
-        [unit_for("comms"), *EXTERNAL_UNITS]
-    )
+    assert status["profile"] == status["profile_requested"] == Profile.GROUND.value
+    # GROUND runs everything a person looking at the satellite needs.
+    assert sorted(units_touched(executor, "start")) == [DASHBOARD_UNIT, *MISSION_UNITS]
     # Nothing was running, so nothing was stopped: the state of every unit is
     # read before a stop is issued, not after.
     assert units_touched(executor, "stop") == []
@@ -163,62 +205,81 @@ def test_the_status_is_retained_at_qos_1_so_a_late_subscriber_learns_the_truth(h
 # ── apply_profile ───────────────────────────────────────────────────────────
 
 
-def test_applying_expo_stops_the_external_units_brings_up_the_ap_and_starts_the_mission(build):
-    # The transition an operator actually makes: HOSTED is up with the unrelated
-    # services running, and the satellite is taken to a science fair.
-    service, client, executor = build(dict.fromkeys(EXTERNAL_UNITS, "active"))
+def test_ground_with_no_network_falls_back_to_its_access_point(build):
+    # The satellite switched on somewhere new: none of the saved networks
+    # answers, so it becomes the network and the address on its sticker works.
+    service, client, executor = build()
+    executor.fails = (NO_NETWORK,)
     # What NetworkManager answers when asked what the connection broadcasts. The
     # SSID is not in profiles.yaml at all since 2026-09-04 — the profile names a
     # connection, and the name a visitor types comes from the radio's own answer.
     executor.outputs[SSID_QUERY] = "cubesat\n"
-    service.handle({"action": "apply_profile", "profile": "EXPO", "request_id": "req_010"})
+    service.handle({"action": "apply_profile", "profile": "GROUND", "request_id": "req_010"})
 
     assert sorted(units_touched(executor, "start")) == [DASHBOARD_UNIT, *MISSION_UNITS]
-    assert sorted(units_touched(executor, "stop")) == list(EXTERNAL_UNITS)
     assert ("nmcli", "connection", "up", AP_CONNECTION, "ifname", "wlan0") in executor.calls
 
     status = client.last(TOPICS["host_status"])
-    assert status["profile"] == "EXPO"
-    assert status["network"] == {"mode": "ap", "ssid": "cubesat", "clients": 0}
+    assert status["profile"] == "GROUND"
+    assert status["network"] == {"mode": "ap", "ssid": "cubesat", "clients": 0, "fallback": True}
     assert status["governor"] == "ondemand"
     assert status["errors"] == []
     assert status["units"][unit_for("adcs")] == "active"
-    assert status["units"]["telegram-bot.service"] == "inactive"
+
+
+def test_ground_on_a_known_network_stays_a_client(hostd):
+    service, client, executor = hostd
+    service.handle({"action": "apply_profile", "profile": "GROUND"})
+    assert client.last(TOPICS["host_status"])["network"]["mode"] == "client"
+    assert not any(call[:3] == ("nmcli", "connection", "up") for call in executor.calls)
 
 
 def test_the_order_is_stop_then_network_then_start(build):
     # The units being stopped hold the I2C bus, the camera and the radio the
     # incoming ones are about to want; and the services come up onto a network
     # that is already in the mode they were promised.
-    service, _, executor = build(dict.fromkeys(EXTERNAL_UNITS, "active"))
-    service.handle({"action": "apply_profile", "profile": "EXPO"})
+    service, _, executor = build(dict.fromkeys(MISSION_UNITS, "active"))
+    executor.fails = (NO_NETWORK,)
+    service.handle({"action": "apply_profile", "profile": "MAINTENANCE"})
+    service.handle({"action": "apply_profile", "profile": "GROUND"})
+    # MAINTENANCE stopped the mission units; GROUND has the same network, so
+    # take the radio through FLIGHT to see all three steps in one apply.
+    service.handle({"action": "apply_profile", "profile": "FLIGHT"})
+    executor.calls.clear()
+    service.handle({"action": "apply_profile", "profile": "MAINTENANCE"})
 
     verbs = [call for call in executor.calls if call[:1] == ("systemctl",) or call[0] == "nmcli"]
     stopped = max(i for i, call in enumerate(verbs) if call[:2] == ("systemctl", "stop"))
-    ap = next(i for i, call in enumerate(verbs) if call[:3] == ("nmcli", "connection", "up"))
-    started = min(i for i, call in enumerate(verbs) if call[:2] == ("systemctl", "start"))
-    assert stopped < ap < started
+    radio = next(i for i, call in enumerate(verbs) if call[:3] == ("nmcli", "radio", "wifi"))
+    assert stopped < radio
+    executor.calls.clear()
+    service.handle({"action": "apply_profile", "profile": "FLIGHT"})
+    service.handle({"action": "apply_profile", "profile": "GROUND"})
+    verbs = [call for call in executor.calls if call[:1] == ("systemctl",) or call[0] == "nmcli"]
+    ap = max(i for i, call in enumerate(verbs) if call[:3] == ("nmcli", "connection", "up"))
+    started = max(i for i, call in enumerate(verbs) if call[:2] == ("systemctl", "start"))
+    assert ap < started
 
 
 def test_applying_the_active_profile_again_restarts_nothing(hostd):
     # A profile switch during a demonstration must not bounce the service
     # driving the screen.
     service, client, executor = hostd
-    service.handle({"action": "apply_profile", "profile": "EXPO"})
+    service.handle({"action": "apply_profile", "profile": "GROUND"})
     executor.calls.clear()
 
-    service.handle({"action": "apply_profile", "profile": "EXPO"})
+    service.handle({"action": "apply_profile", "profile": "GROUND"})
 
     assert units_touched(executor, "start") == []
     assert units_touched(executor, "stop") == []
     # And the access point was not dropped and rebuilt underneath its clients.
     assert not any(call[:3] == ("nmcli", "connection", "up") for call in executor.calls)
-    assert client.last(TOPICS["host_status"])["profile"] == "EXPO"
+    assert client.last(TOPICS["host_status"])["profile"] == "GROUND"
 
 
 def test_switching_profiles_stops_what_the_new_one_does_not_ask_for(hostd):
     service, _, executor = hostd
-    service.handle({"action": "apply_profile", "profile": "EXPO"})
+    service.handle({"action": "apply_profile", "profile": "GROUND"})
     executor.calls.clear()
 
     # FLIGHT runs the same four services but no dashboard: exactly one unit
@@ -233,7 +294,7 @@ def test_an_unknown_profile_is_refused_and_nothing_is_touched(hostd):
     # A profile that does not exist is not a reason to leave the platform
     # half-way between two that do.
     service, client, executor = hostd
-    service.handle({"action": "apply_profile", "profile": "EXPO"})
+    service.handle({"action": "apply_profile", "profile": "GROUND"})
     executor.calls.clear()
 
     result = service.handle({"action": "apply_profile", "profile": "PARTY"})
@@ -241,7 +302,7 @@ def test_an_unknown_profile_is_refused_and_nothing_is_touched(hostd):
     assert executor.calls == []
     assert result["ok"] is False
     status = client.last(TOPICS["host_status"])
-    assert status["profile"] == "EXPO"
+    assert status["profile"] == "GROUND"
     assert status["profile_requested"] == "PARTY"
     assert "unknown profile" in status["errors"][0]
 
@@ -257,8 +318,8 @@ def test_a_profile_can_also_be_named_the_way_a_ground_command_names_it(hostd):
     # Tolerance about shape, not a second vocabulary: the actions, the checks
     # and the effects are the same ones.
     service, client, _ = hostd
-    service.handle({"action": "apply_profile", "params": {"profile": "DEMO"}})
-    assert client.last(TOPICS["host_status"])["profile"] == "DEMO"
+    service.handle({"action": "apply_profile", "params": {"profile": "GROUND"}})
+    assert client.last(TOPICS["host_status"])["profile"] == "GROUND"
 
 
 # ── partial application ─────────────────────────────────────────────────────
@@ -268,15 +329,15 @@ def test_a_unit_that_refuses_to_start_does_not_let_the_profile_claim_success(hos
     # OBC refuses to deploy into a profile it did not get; a `profile` field
     # that claimed success would take that guard away.
     service, client, executor = hostd
-    service.handle({"action": "apply_profile", "profile": "HOSTED"})
+    service.handle({"action": "apply_profile", "profile": "MAINTENANCE"})
     executor.fails = (("systemctl", "start", unit_for("dhs")),)
 
-    result = service.handle({"action": "apply_profile", "profile": "EXPO"})
+    result = service.handle({"action": "apply_profile", "profile": "GROUND"})
 
     assert result["ok"] is False
     status = client.last(TOPICS["host_status"])
-    assert status["profile"] == "HOSTED"
-    assert status["profile_requested"] == "EXPO"
+    assert status["profile"] == "MAINTENANCE"
+    assert status["profile_requested"] == "GROUND"
     assert any(unit_for("dhs") in error for error in status["errors"])
     # The rest of the profile was still applied: a platform that got its AP but
     # not its recorder is a state worth reaching and seeing.
@@ -289,7 +350,7 @@ def test_the_mdns_daemon_is_not_swept_up_with_the_profiles_units(build):
     # profile did not ask for" must leave it to the network module.
     service, client, executor = build({MDNS_UNIT: "active"})
 
-    service.handle({"action": "apply_profile", "profile": "EXPO"})  # advertise_mdns: true
+    service.handle({"action": "apply_profile", "profile": "GROUND"})  # advertise_mdns: true
 
     assert ("systemctl", "stop", MDNS_UNIT) not in executor.calls
     assert ("systemctl", "start", MDNS_UNIT) in executor.calls
@@ -308,7 +369,7 @@ def test_a_boot_profile_that_only_half_applied_still_says_what_it_wanted(hostd):
 
     status = client.last(TOPICS["host_status"])
     assert status["profile"] is None
-    assert status["profile_requested"] == Profile.HOSTED.value
+    assert status["profile_requested"] == Profile.GROUND.value
     assert status["errors"] and all(isinstance(error, str) for error in status["errors"])
     assert any("radio" in error for error in status["errors"])
     # And the rest of the report is still a report: units were read, the mode is
@@ -320,13 +381,13 @@ def test_a_boot_profile_that_only_half_applied_still_says_what_it_wanted(hostd):
 def test_an_access_point_that_never_came_up_is_a_partial_application(hostd):
     # The real failure this distinction exists for: services running, no network.
     service, client, executor = hostd
-    executor.fails = (("nmcli", "connection", "up"),)
+    executor.fails = (NO_NETWORK, ("nmcli", "connection", "up"))
 
-    service.handle({"action": "apply_profile", "profile": "EXPO"})
+    service.handle({"action": "apply_profile", "profile": "GROUND"})
 
     status = client.last(TOPICS["host_status"])
     assert status["profile"] is None
-    assert status["profile_requested"] == "EXPO"
+    assert status["profile_requested"] == "GROUND"
     assert status["network"]["mode"] == "unknown"
     assert any(AP_CONNECTION in error for error in status["errors"])
     assert unit_for("adcs") in units_touched(executor, "start")
@@ -336,12 +397,12 @@ def test_a_network_that_failed_is_retried_on_the_next_application(hostd):
     # Otherwise the "already in this mode" shortcut would make a failed AP
     # permanent until a different profile happened to be applied.
     service, _, executor = hostd
-    executor.fails = (("nmcli", "connection", "up"),)
-    service.handle({"action": "apply_profile", "profile": "EXPO"})
-    executor.fails = ()
+    executor.fails = (NO_NETWORK, ("nmcli", "connection", "up"))
+    service.handle({"action": "apply_profile", "profile": "GROUND"})
+    executor.fails = (NO_NETWORK,)
     executor.calls.clear()
 
-    service.handle({"action": "apply_profile", "profile": "EXPO"})
+    service.handle({"action": "apply_profile", "profile": "GROUND"})
 
     assert any(call[:3] == ("nmcli", "connection", "up") for call in executor.calls)
 
@@ -356,7 +417,7 @@ def test_a_unit_outside_the_allowlist_is_reported_and_never_spawned(hostd, monke
         raise Refused(f"{unit} is not on the allowlist")
 
     monkeypatch.setattr(service._host, "unit_state", refuse)
-    service.handle({"action": "apply_profile", "profile": "EXPO"})
+    service.handle({"action": "apply_profile", "profile": "GROUND"})
 
     status = client.last(TOPICS["host_status"])
     assert status["profile"] is None
@@ -366,7 +427,7 @@ def test_a_unit_outside_the_allowlist_is_reported_and_never_spawned(hostd, monke
 def test_a_governor_that_cannot_be_set_is_a_partial_application(hostd):
     service, client, executor = hostd
     executor.governor_error = "sysfs is read-only"
-    service.handle({"action": "apply_profile", "profile": "EXPO"})
+    service.handle({"action": "apply_profile", "profile": "GROUND"})
     status = client.last(TOPICS["host_status"])
     assert status["profile"] is None
     assert status["governor"] is None
@@ -379,83 +440,11 @@ def test_failing_to_note_the_profile_is_reported_but_does_not_fail_it(hostd, mon
     service, client, _ = hostd
     monkeypatch.setattr(config, "LAST_PROFILE_FILE", tmp_path)  # a directory
 
-    service.handle({"action": "apply_profile", "profile": "DEMO"})
+    service.handle({"action": "apply_profile", "profile": "GROUND"})
 
     status = client.last(TOPICS["host_status"])
-    assert status["profile"] == "DEMO"
+    assert status["profile"] == "GROUND"
     assert any("could not record the profile" in error for error in status["errors"])
-
-
-SUBSET_YAML = """
-default_profile: HOSTED
-external_units:
-  - unit: telegram-bot.service
-  - unit: starmap.service
-  - unit: syncthing.service
-profiles:
-  HOSTED:
-    mission: standby
-    network: { mode: client }
-    external_units: [telegram-bot.service]
-    services: [comms]
-    persistence: none
-  DEMO:
-    mission: active
-    network: { mode: client }
-    external_units: [telegram-bot.service, starmap.service]
-    services: [comms]
-    persistence: none
-"""
-
-
-def test_a_profile_starts_the_external_units_it_names_and_stops_the_rest(build, tmp_path):
-    # The point of naming units rather than saying "start": telegram-bot belongs
-    # on the desk, starmap only during a demonstration, syncthing in neither.
-    # What a profile does not name is stopped, never left as it was found —
-    # otherwise the platform would depend on which profile preceded it.
-    path = tmp_path / "profiles.yaml"
-    path.write_text(SUBSET_YAML)
-    running = dict.fromkeys(
-        ["telegram-bot.service", "starmap.service", "syncthing.service"], "active"
-    )
-    service, _, executor = build(running, profile_config=profiles.load(path))
-
-    service.handle({"action": "apply_profile", "profile": "DEMO"})
-
-    assert units_touched(executor, "stop") == ["syncthing.service"]
-    # The two external units it wants were already up, so only the mission
-    # service was started: re-applying must not restart a healthy service.
-    assert units_touched(executor, "start") == [unit_for("comms")]
-
-    executor.calls.clear()
-    service.handle({"action": "apply_profile", "profile": "HOSTED"})
-
-    # HOSTED wants one of the two DEMO left running, and the same mission
-    # service — so exactly one unit moves, in one direction.
-    assert units_touched(executor, "stop") == ["starmap.service"]
-    assert units_touched(executor, "start") == []
-
-
-# ── the allowlist, from the outside ─────────────────────────────────────────
-
-
-def test_a_profile_registry_naming_the_branch_hostd_sits_on_can_never_stop_it(build, tmp_path):
-    # Every control path in this design runs through the broker, OBC is the only
-    # thing that decides anything, and NetworkManager is the way back to a
-    # reachable profile. Without the deny all four would be stopped here — and
-    # after the fourth there would be no route back to a profile with SSH in it.
-    denied = ["mosquitto.service", "cubesat@obc.service", "cubesat-hostd.service",
-              "NetworkManager.service"]
-    dangerous = profiles_yaml(tmp_path / "profiles.yaml", [*denied, "starmap.service"])
-    service, _, executor = build(
-        dict.fromkeys([*denied, "starmap.service"], "active"), profile_config=dangerous
-    )
-
-    service.handle({"action": "apply_profile", "profile": "EXPO"})  # external_units: stop
-
-    touched = {call[2] for call in executor.calls if call[:1] == ("systemctl",) and len(call) > 2}
-    assert not touched & set(denied)
-    assert "starmap.service" in touched
 
 
 # ── the TTL ─────────────────────────────────────────────────────────────────
@@ -475,16 +464,18 @@ def test_a_ttl_on_the_command_wins_over_the_profiles_own(hostd):
     assert client.last(TOPICS["host_status"])["ttl_expires_at"] == NOW + 30 * 60
 
 
-@pytest.mark.parametrize("ttl", [None, 0, -5, True, "soon"])
+@pytest.mark.parametrize("ttl", [None, 0, -5, True, "soon", float("inf"), float("nan")])
 def test_a_meaningless_ttl_falls_back_to_the_profiles_own(hostd, ttl):
+    # inf and nan included: either would publish a deadline that is not a
+    # number JSON can carry, and inf would mean a FLIGHT that never expires.
     service, client, _ = hostd
-    service.handle({"action": "apply_profile", "profile": "DIAG", "ttl_minutes": ttl})
-    assert client.last(TOPICS["host_status"])["ttl_expires_at"] == NOW + 120 * 60
+    service.handle({"action": "apply_profile", "profile": "FLIGHT", "ttl_minutes": ttl})
+    assert client.last(TOPICS["host_status"])["ttl_expires_at"] == NOW + 600 * 60
 
 
 def test_a_profile_with_no_expiry_publishes_null(hostd):
     service, client, _ = hostd
-    service.handle({"action": "apply_profile", "profile": "EXPO"})
+    service.handle({"action": "apply_profile", "profile": "GROUND"})
     assert client.last(TOPICS["host_status"])["ttl_expires_at"] is None
 
 
@@ -557,10 +548,10 @@ def test_a_resume_counts_and_the_boot_that_follows_it_carries_the_count(hostd, b
 
 def test_a_profile_asked_for_by_anybody_clears_the_count(hostd):
     # A decision other than a resume has been taken, so this is not a loop: a
-    # ground command, or a TTL sending the satellite back to HOSTED.
+    # ground command, or a TTL sending the satellite back to GROUND.
     service, _, _ = hostd
     service.handle({"action": "apply_profile", "profile": "FLIGHT", "resume": True})
-    service.handle({"action": "apply_profile", "profile": "DEMO"})
+    service.handle({"action": "apply_profile", "profile": "GROUND"})
     assert read_file().resume_count == 0
 
 
@@ -602,7 +593,7 @@ def test_the_boot_flag_says_whether_anybody_has_asked_for_a_profile_yet(hostd):
     service.on_start()
     assert client.last(TOPICS["host_status"])["boot"] is True
 
-    service.handle({"action": "apply_profile", "profile": "DEMO"})
+    service.handle({"action": "apply_profile", "profile": "GROUND"})
     assert client.last(TOPICS["host_status"])["boot"] is False
 
 
@@ -625,10 +616,10 @@ def test_a_first_ever_start_publishes_no_previous_run(hostd):
 
 def test_restarting_one_service_touches_only_that_unit(hostd):
     # Why the action exists at all: re-applying a profile to restart one service
-    # would stop and start everything else the profile names, which in EXPO means
+    # would stop and start everything else the profile names, which in GROUND means
     # taking the dashboard away from a room full of people.
     service, client, executor = hostd
-    service.handle({"action": "apply_profile", "profile": "DEMO"})
+    service.handle({"action": "apply_profile", "profile": "GROUND"})
     executor.calls.clear()
 
     result = service.handle({"action": "restart_service", "params": {"service": "adcs"}})
@@ -638,7 +629,7 @@ def test_restarting_one_service_touches_only_that_unit(hostd):
     restarted = [call for call in executor.calls if "restart" in call]
     assert len(restarted) == 1
     # And it is not a change of profile.
-    assert client.last(TOPICS["host_status"])["profile"] == "DEMO"
+    assert client.last(TOPICS["host_status"])["profile"] == "GROUND"
 
 
 def test_a_service_this_satellite_does_not_have_is_refused(hostd):
@@ -688,7 +679,7 @@ def test_a_restart_that_systemd_refuses_is_reported_not_raised(build, tmp_path):
 def test_set_governor_changes_the_governor_and_nothing_else(hostd):
     # LOW_POWER lowers the governor inside the profile it is already in.
     service, client, executor = hostd
-    service.handle({"action": "apply_profile", "profile": "DEMO"})
+    service.handle({"action": "apply_profile", "profile": "GROUND"})
     executor.calls.clear()
 
     result = service.handle({"action": "set_governor", "params": {"governor": "powersave"}})
@@ -698,7 +689,7 @@ def test_set_governor_changes_the_governor_and_nothing_else(hostd):
     assert executor.calls == []
     status = client.last(TOPICS["host_status"])
     assert status["governor"] == "powersave"
-    assert status["profile"] == "DEMO"
+    assert status["profile"] == "GROUND"
 
 
 def test_an_unknown_governor_is_refused_without_touching_the_host(hostd):
@@ -768,21 +759,28 @@ def test_an_action_arriving_over_mqtt_takes_the_same_path(hostd):
     assert client.last(TOPICS["host_status"])["profile"] == "MAINTENANCE"
 
 
-def test_hosted_stops_the_mission_services_a_previous_profile_left_running(build):
-    # Coming back from EXPO to the desk: the dashboard and the sensors go, the
-    # unrelated ones come back — and COMMS stays up across the switch, because
-    # HOSTED keeps listening on LoRa.
+def test_a_unit_that_refuses_to_stop_is_a_partial_application(build):
+    service, client, executor = build(dict.fromkeys([DASHBOARD_UNIT], "active"))
+    executor.fails = (("systemctl", "stop", DASHBOARD_UNIT),)
+
+    result = service.handle({"action": "apply_profile", "profile": "FLIGHT"})
+
+    assert result["ok"] is False
+    assert any(f"stop {DASHBOARD_UNIT}" in error for error in result["errors"])
+    # The rest still went ahead.
+    assert sorted(units_touched(executor, "start")) == sorted(MISSION_UNITS)
+
+
+def test_maintenance_stops_everything_ground_left_running(build):
+    # Into the workshop: the dashboard, the sensors and the link all go, COMMS
+    # included, because reflashing the Heltec needs /dev/serial0 free.
     active = dict.fromkeys([DASHBOARD_UNIT, *MISSION_UNITS], "active")
     service, _, executor = build(active)
 
-    service.handle({"action": "apply_profile", "profile": "HOSTED"})
+    service.handle({"action": "apply_profile", "profile": "MAINTENANCE"})
 
-    stopped = sorted(units_touched(executor, "stop"))
-    assert unit_for("comms") not in stopped
-    assert stopped == sorted(
-        [DASHBOARD_UNIT, *(u for u in MISSION_UNITS if u != unit_for("comms"))]
-    )
-    assert sorted(units_touched(executor, "start")) == list(EXTERNAL_UNITS)
+    assert sorted(units_touched(executor, "stop")) == sorted([DASHBOARD_UNIT, *MISSION_UNITS])
+    assert units_touched(executor, "start") == []
 
 
 def test_the_real_executor_is_asked_for_when_none_is_given(service_factory, monkeypatch):
@@ -801,7 +799,7 @@ def test_a_host_action_that_explodes_unexpectedly_is_reported_not_raised(hostd, 
         raise ExecutorError("dbus is not answering")
 
     monkeypatch.setattr(service._host, "unit_state", explode)
-    service.handle({"action": "apply_profile", "profile": "EXPO"})
+    service.handle({"action": "apply_profile", "profile": "GROUND"})
     assert client.last(TOPICS["host_status"])["profile"] is None
 
 
@@ -826,3 +824,281 @@ def test_a_reconnect_republishes_the_retained_host_status(hostd):
     before = len(client.payloads(TOPICS["host_status"]))
     service.on_connected()
     assert len(client.payloads(TOPICS["host_status"])) == before + 1
+
+
+# ── the two files: current-profile and last-profile ─────────────────────────
+
+
+def test_the_boot_default_waits_for_obc_before_it_overwrites_the_last_run(hostd):
+    # Until OBC has weighed the interrupted run, that run is what a second reset
+    # needs to find on the card. The tmpfs copy describes this run at once.
+    service, _, _ = hostd
+    last_profile_file.write(config.LAST_PROFILE_FILE, last_profile_file.PreviousRun("FLIGHT"))
+
+    service.on_start()
+
+    assert read_file().profile == "FLIGHT"
+    assert last_profile_file.read(config.CURRENT_PROFILE_FILE).profile == "GROUND"
+
+
+def test_any_other_apply_writes_both_files(hostd):
+    service, _, _ = hostd
+    service.handle({"action": "apply_profile", "profile": "FLIGHT"})
+    assert read_file().profile == "FLIGHT"
+    assert last_profile_file.read(config.CURRENT_PROFILE_FILE).profile == "FLIGHT"
+
+
+def test_a_current_profile_it_cannot_write_is_noted_not_fatal(hostd, monkeypatch, tmp_path):
+    service, client, _ = hostd
+    monkeypatch.setattr(config, "CURRENT_PROFILE_FILE", tmp_path)  # a directory
+
+    result = service.handle({"action": "apply_profile", "profile": "FLIGHT"})
+
+    assert result["ok"] is True
+    assert client.last(TOPICS["host_status"])["profile"] == "FLIGHT"
+    assert any("could not record the profile" in error for error in result["errors"])
+
+
+# ── boot_settled ────────────────────────────────────────────────────────────
+
+
+def test_boot_settled_ends_the_boot_and_records_the_run_in_progress(hostd):
+    service, client, executor = hostd
+    last_profile_file.write(config.LAST_PROFILE_FILE, last_profile_file.PreviousRun("FLIGHT"))
+    service.on_start()
+    executor.calls.clear()
+
+    assert service.handle({"action": "boot_settled"})["ok"] is True
+
+    status = client.last(TOPICS["host_status"])
+    assert status["boot"] is False
+    assert status["profile"] == "GROUND"
+    assert read_file().profile == "GROUND"
+    # Bookkeeping only: the platform is not touched.
+    assert executor.calls == []
+
+
+def test_boot_settled_twice_changes_nothing_the_second_time(hostd):
+    # Once boot is false — settled already, or a profile asked for since — the
+    # file describes a decision, and re-writing it from the boot apply would
+    # undo that decision.
+    service, client, _ = hostd
+    service.on_start()
+    service.handle({"action": "apply_profile", "profile": "FLIGHT"})
+
+    assert service.handle({"action": "boot_settled"})["ok"] is True
+
+    assert read_file().profile == "FLIGHT"
+    assert client.last(TOPICS["host_status"])["boot"] is False
+
+
+def test_boot_settled_before_any_profile_still_ends_the_boot(hostd):
+    service, client, _ = hostd
+    service._boot = True  # a boot whose apply never got as far as the note
+
+    assert service.handle({"action": "boot_settled"})["ok"] is True
+
+    assert client.last(TOPICS["host_status"])["boot"] is False
+    assert read_file() is None
+
+
+def test_boot_settled_survives_a_file_it_cannot_write(hostd, monkeypatch, tmp_path):
+    service, _, _ = hostd
+    service.on_start()
+    monkeypatch.setattr(config, "LAST_PROFILE_FILE", tmp_path)  # a directory
+
+    result = service.handle({"action": "boot_settled"})
+
+    assert result["ok"] is True
+    assert any("could not record the profile" in error for error in result["errors"])
+
+
+# ── a HOSTD restart within one boot ─────────────────────────────────────────
+
+
+def test_a_restart_within_a_boot_restores_the_run_on_the_terms_it_had(hostd, build):
+    # A crash and Restart=always must not drop a trip to GROUND: the same run
+    # continues, with its own deadline, label and resume count.
+    first, _, _ = hostd
+    first.handle(
+        {"action": "apply_profile", "profile": "FLIGHT", "resume": True,
+         "ttl_minutes": 30, "mission_label": "walk to work"}
+    )
+
+    again, client, _ = build(clock=lambda: NOW + 600)
+    again.on_start()
+
+    status = client.last(TOPICS["host_status"])
+    assert status["profile"] == "FLIGHT"
+    # Absolute, never a fresh term from the restart.
+    assert status["ttl_expires_at"] == NOW + 30 * 60
+    # Not a boot: OBC must not weigh a resume a second time.
+    assert status["boot"] is False
+    current = last_profile_file.read(config.CURRENT_PROFILE_FILE)
+    assert current.mission_label == "walk to work"
+    assert current.resume_count == 1
+    assert read_file().resume_count == 1
+
+
+def test_a_restored_profile_without_a_deadline_has_none(hostd, build):
+    first, _, _ = hostd
+    first.handle({"action": "apply_profile", "profile": "GROUND"})
+    again, client, _ = build()
+    again.on_start()
+    status = client.last(TOPICS["host_status"])
+    assert status["profile"] == "GROUND"
+    assert status["ttl_expires_at"] is None
+    assert status["boot"] is False
+
+
+@pytest.mark.parametrize("profile", ["HOSTED", None])
+def test_a_current_profile_this_build_cannot_apply_is_a_boot(hostd, profile):
+    service, client, _ = hostd
+    last_profile_file.write(config.CURRENT_PROFILE_FILE, last_profile_file.PreviousRun(profile))
+
+    service.on_start()
+
+    status = client.last(TOPICS["host_status"])
+    assert status["profile"] == "GROUND"
+    assert status["boot"] is True
+
+
+@pytest.mark.parametrize("deadline", [float("inf"), float("nan"), "soon", True])
+def test_a_restored_deadline_that_is_not_a_number_is_dropped(hostd, deadline):
+    service, client, _ = hostd
+    service.handle(
+        {"action": "apply_profile", "profile": "FLIGHT", "restored": True,
+         "ttl_expires_at": deadline}
+    )
+    assert client.last(TOPICS["host_status"])["ttl_expires_at"] is None
+
+
+# ── reboot ──────────────────────────────────────────────────────────────────
+
+
+def test_a_reboot_is_noted_on_the_card_before_the_host_is_asked(hostd):
+    # The note is the point: a FLIGHT in last-profile with no mains would make
+    # the next boot resume the trip the operator just asked to get out of.
+    service, client, executor = hostd
+    service.handle({"action": "apply_profile", "profile": "FLIGHT"})
+    executor.calls.clear()
+    seen_at_reboot = []
+    original = executor.run
+
+    def run(argv, **kwargs):
+        if tuple(argv) == ("systemctl", "reboot"):
+            seen_at_reboot.append(read_file())
+        return original(argv, **kwargs)
+
+    executor.run = run
+
+    result = service.handle({"action": "reboot", "params": {"reason": "ground command"}})
+
+    assert result["ok"] is True
+    assert ("systemctl", "reboot") in executor.calls
+    assert seen_at_reboot[0].ended_by == "reboot"
+    assert seen_at_reboot[0].profile == "FLIGHT"
+    assert client.last(TOPICS["host_status"])["errors"] == []
+
+
+def test_a_reboot_before_any_profile_still_reboots(hostd):
+    service, _, executor = hostd
+    assert service.handle({"action": "reboot"})["ok"] is True
+    assert ("systemctl", "reboot") in executor.calls
+    assert read_file() is None
+
+
+def test_a_reboot_whose_note_cannot_be_written_is_still_carried_out(hostd, monkeypatch, tmp_path):
+    # Refusing over a file would leave the satellite exactly where the operator
+    # was trying to get it out of; the resume fences still stand.
+    service, _, executor = hostd
+    service.handle({"action": "apply_profile", "profile": "FLIGHT"})
+    monkeypatch.setattr(config, "LAST_PROFILE_FILE", tmp_path)  # a directory
+
+    result = service.handle({"action": "reboot"})
+
+    assert result["ok"] is True
+    assert ("systemctl", "reboot") in executor.calls
+    assert any("could not record the reboot" in error for error in result["errors"])
+
+
+def test_a_reboot_the_host_refused_is_reported(hostd):
+    service, client, executor = hostd
+    executor.fails = (("systemctl", "reboot"),)
+    result = service.handle({"action": "reboot"})
+    assert result["ok"] is False
+    assert any("reboot" in error for error in client.last(TOPICS["host_status"])["errors"])
+
+
+# ── request_id ──────────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("request_id", ["a" * 65, "has space", "line\nbreak", 7, ""])
+def test_a_malformed_request_id_is_dropped_and_the_action_still_runs(hostd, caplog, request_id):
+    # It would otherwise reach the log verbatim — and a newline in a root
+    # service's log is a forged line.
+    service, client, _ = hostd
+    with caplog.at_level("WARNING"):
+        result = service.handle(
+            {"action": "apply_profile", "profile": "FLIGHT", "request_id": request_id}
+        )
+    assert result["ok"] is True
+    assert "malformed request_id" in caplog.text
+    assert client.last(TOPICS["host_status"])["profile"] == "FLIGHT"
+
+
+def test_a_well_formed_request_id_is_not_remarked_on(hostd, caplog):
+    service, _, _ = hostd
+    with caplog.at_level("WARNING"):
+        service.handle({"action": "clear_resume", "request_id": "cli-1700000000.5:abc_-"})
+    assert "malformed request_id" not in caplog.text
+
+
+# ── the worker thread ───────────────────────────────────────────────────────
+
+
+def test_broker_actions_are_handled_synchronously_by_default(hostd):
+    service, client, _ = hostd
+    client.deliver(TOPICS["host_command"], {"action": "apply_profile", "profile": "FLIGHT"})
+    assert service._inbox.empty()
+    assert client.last(TOPICS["host_status"])["profile"] == "FLIGHT"
+
+
+def test_with_a_worker_broker_actions_leave_pahos_thread_at_once(build):
+    # An apply can hold the thread for minutes; past the broker's keepalive
+    # that would cost HOSTD its connection and announce its last will.
+    service, client, _ = build(worker=True)
+    service.on_start()
+    worker = service._worker
+    assert worker is not None and worker.is_alive()
+
+    client.deliver(TOPICS["host_command"], {"action": "apply_profile", "profile": "FLIGHT"})
+    service.on_stop()  # the sentinel queues behind the action, so it still runs
+    worker.join(timeout=5)
+
+    assert not worker.is_alive()
+    assert client.last(TOPICS["host_status"])["profile"] == "FLIGHT"
+
+
+def test_stopping_without_a_worker_queues_nothing(hostd):
+    service, _, _ = hostd
+    service.on_stop()
+    assert service._inbox.empty()
+
+
+def test_the_entry_point_runs_hostd_with_its_worker(monkeypatch):
+    from cubesat.hostd import __main__ as entry
+
+    built = {}
+
+    class Fake:
+        def __init__(self, **kwargs):
+            built.update(kwargs)
+
+        def run(self):
+            built["ran"] = True
+
+    monkeypatch.setattr(entry, "HostdService", Fake)
+    monkeypatch.setattr(entry, "setup_logging", lambda _name: None)
+    entry.main()
+    assert built == {"worker": True, "ran": True}

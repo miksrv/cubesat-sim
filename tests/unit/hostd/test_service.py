@@ -17,7 +17,7 @@ from cubesat.hostd.allowlist import DASHBOARD_UNIT, MDNS_UNIT, Refused, unit_for
 from cubesat.hostd.executor import ExecutorError
 from cubesat.hostd.service import HostdService
 from tests.unit.hostd.test_executor import ScriptedExecutor
-from tests.unit.hostd.test_network import AP_CONNECTION, SSID_QUERY, FakeTime
+from tests.unit.hostd.test_network import AP_CONNECTION, SSID_QUERY
 
 MISSION_UNITS = tuple(unit_for(service) for service in ("adcs", "comms", "dhs", "payload"))
 
@@ -35,7 +35,7 @@ profiles:
     network:
       mode: client
       fallback: cubesat-ap
-      fallback_after_sec: 10
+      fallback_attempts: 1
       advertise_mdns: true
     services: [adcs, payload, dhs, comms]
     dashboard: true
@@ -57,7 +57,7 @@ profiles:
     network:
       mode: client
       fallback: cubesat-ap
-      fallback_after_sec: 10
+      fallback_attempts: 1
       advertise_mdns: true
     services: []
     dashboard: false
@@ -94,11 +94,7 @@ def profile_document(tmp_path):
 
 @pytest.fixture
 def build(service_factory, profile_document):
-    """Build HOSTD over a recording executor, optionally with units already up.
-
-    The network module's clock and sleep are this test's own, so a fallback
-    wait is arithmetic rather than ten real seconds.
-    """
+    """Build HOSTD over a recording executor, optionally with units already up."""
 
     def make(states=None, profile_config=None, **kwargs):
         executor = ScriptedExecutor(states=states)
@@ -109,9 +105,6 @@ def build(service_factory, profile_document):
             socket_path=None,
             **{"clock": lambda: NOW, **kwargs},
         )
-        time = FakeTime()
-        service._network._clock = time.clock
-        service._network._sleep = time.sleep
         return service, client, executor
 
     return make
@@ -221,7 +214,13 @@ def test_ground_with_no_network_falls_back_to_its_access_point(build):
 
     status = client.last(TOPICS["host_status"])
     assert status["profile"] == "GROUND"
-    assert status["network"] == {"mode": "ap", "ssid": "cubesat", "clients": 0, "fallback": True}
+    assert status["network"] == {
+        "mode": "ap",
+        "ssid": "cubesat",
+        "clients": 0,
+        "fallback": True,
+        "address": None,
+    }
     assert status["governor"] == "ondemand"
     assert status["errors"] == []
     assert status["units"][unit_for("adcs")] == "active"
@@ -712,9 +711,7 @@ def test_set_governor_with_no_governor_named_is_reported(hostd):
 def test_poweroff_is_the_one_action_that_changes_host_power(hostd, caplog):
     service, client, executor = hostd
     with caplog.at_level("WARNING"):
-        result = service.handle(
-            {"action": "poweroff", "params": {"reason": "battery_critical"}}
-        )
+        result = service.handle({"action": "poweroff", "params": {"reason": "battery_critical"}})
     assert result["ok"] is True
     assert executor.calls[-1] == ("systemctl", "poweroff")
     assert "battery_critical" in caplog.text
@@ -747,9 +744,7 @@ def test_an_action_hostd_does_not_know_is_reported_and_not_guessed_at(hostd, cap
         result = service.handle({"action": "reflash_the_radio"})
     assert result["ok"] is False
     assert executor.calls == []
-    assert client.last(TOPICS["host_status"])["errors"] == [
-        "unknown action 'reflash_the_radio'"
-    ]
+    assert client.last(TOPICS["host_status"])["errors"] == ["unknown action 'reflash_the_radio'"]
 
 
 def test_an_action_arriving_over_mqtt_takes_the_same_path(hostd):
@@ -921,8 +916,13 @@ def test_a_restart_within_a_boot_restores_the_run_on_the_terms_it_had(hostd, bui
     # continues, with its own deadline, label and resume count.
     first, _, _ = hostd
     first.handle(
-        {"action": "apply_profile", "profile": "FLIGHT", "resume": True,
-         "ttl_minutes": 30, "mission_label": "walk to work"}
+        {
+            "action": "apply_profile",
+            "profile": "FLIGHT",
+            "resume": True,
+            "ttl_minutes": 30,
+            "mission_label": "walk to work",
+        }
     )
 
     again, client, _ = build(clock=lambda: NOW + 600)
@@ -967,8 +967,12 @@ def test_a_current_profile_this_build_cannot_apply_is_a_boot(hostd, profile):
 def test_a_restored_deadline_that_is_not_a_number_is_dropped(hostd, deadline):
     service, client, _ = hostd
     service.handle(
-        {"action": "apply_profile", "profile": "FLIGHT", "restored": True,
-         "ttl_expires_at": deadline}
+        {
+            "action": "apply_profile",
+            "profile": "FLIGHT",
+            "restored": True,
+            "ttl_expires_at": deadline,
+        }
     )
     assert client.last(TOPICS["host_status"])["ttl_expires_at"] is None
 
@@ -1102,3 +1106,69 @@ def test_the_entry_point_runs_hostd_with_its_worker(monkeypatch):
     monkeypatch.setattr(entry, "setup_logging", lambda _name: None)
     entry.main()
     assert built == {"worker": True, "ran": True}
+
+
+# ── command results ─────────────────────────────────────────────────────────
+
+
+def results(client):
+    return client.payloads(TOPICS["command_result"])
+
+
+def test_a_relayed_restart_is_answered_once_systemd_has(hostd):
+    service, client, _ = hostd
+    service.handle({"action": "apply_profile", "profile": "GROUND"})
+    service.handle(
+        {"action": "restart_service", "request_id": "ui-1", "params": {"service": "adcs"}}
+    )
+    [answer] = results(client)
+    assert answer["request_id"] == "ui-1"
+    assert answer["command"] == "restart_service"
+    assert answer["service"] == "hostd"
+    assert answer["status"] == "done"
+    assert answer["message"] == "adcs restarted"
+
+
+def test_a_refused_restart_is_answered_with_the_reason(hostd):
+    service, client, _ = hostd
+    service.handle(
+        {"action": "restart_service", "request_id": "ui-2", "params": {"service": "telegram"}}
+    )
+    [answer] = results(client)
+    assert answer["status"] == "failed"
+    assert "unknown service 'telegram'" in answer["message"]
+
+
+def test_an_applied_profile_is_answered_with_its_name(hostd):
+    service, client, _ = hostd
+    service.handle({"action": "apply_profile", "profile": "GROUND", "request_id": "ui-3"})
+    [answer] = results(client)
+    assert (answer["command"], answer["status"]) == ("set_profile", "done")
+    assert answer["message"].startswith("profile GROUND applied")
+
+
+def test_a_reboot_answers_before_the_host_goes(hostd):
+    service, client, _ = hostd
+    service.handle({"action": "reboot", "request_id": "ui-4"})
+    [answer] = results(client)
+    assert (answer["command"], answer["status"]) == ("reboot", "done")
+    assert answer["message"].startswith("rebooting now")
+
+
+def test_actions_obc_takes_on_its_own_are_not_answered(hostd):
+    # No request_id: a boot, a TTL, a descent. Nobody at a console asked.
+    service, client, _ = hostd
+    service.handle({"action": "apply_profile", "profile": "GROUND"})
+    service.handle({"action": "set_governor", "governor": "powersave", "request_id": "x-1"})
+    assert results(client) == []
+
+
+def test_a_done_that_left_a_note_says_so(hostd, tmp_path, monkeypatch):
+    # The profile applied, the bookkeeping file did not: done, with the reason.
+    service, client, _ = hostd
+    monkeypatch.setattr(config, "LAST_PROFILE_FILE", tmp_path)
+    service.handle({"action": "reboot", "request_id": "ui-5"})
+    service.handle({"action": "apply_profile", "profile": "GROUND", "request_id": "ui-6"})
+    answer = results(client)[-1]
+    assert answer["status"] == "done"
+    assert answer["message"].startswith("profile GROUND applied (")

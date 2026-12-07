@@ -30,8 +30,8 @@ profiles:
   # radio included. Somebody is looking at the satellite — the full stack runs,
   # the dashboard is up, and nothing is written to the card.
   #
-  # Wi-Fi joins whatever network NetworkManager remembers; if none has connected
-  # within fallback_after_sec, the satellite raises its own access point
+  # Wi-Fi tries every network NetworkManager remembers, by name, fallback_attempts
+  # times each; if none will have it, the satellite raises its own access point
   # instead, so it is reachable at the address on its sticker wherever it was
   # switched on. Decided once per apply: it does not go back to looking for the
   # home network while visitors are on the access point (see NetworkSpec).
@@ -51,10 +51,14 @@ profiles:
     network:
       mode: client
       fallback: cubesat-ap
-      fallback_after_sec: 60
+      fallback_attempts: 2
       advertise_mdns: true
     services: [adcs, payload, dhs, comms]
     dashboard: true
+    # Live video from the camera in the dashboard, for as long as somebody is
+    # watching (2026-12-06). Only here: it needs the dashboard, and the other
+    # two profiles do not serve one. Absent means false.
+    live_video: true
     persistence: none
     # The radio listens and answers, but does not beacon: the satellite is a
     # metre away and the dashboard is open, so a beacon every minute into a
@@ -106,7 +110,7 @@ profiles:
     network:
       mode: client
       fallback: cubesat-ap
-      fallback_after_sec: 60
+      fallback_attempts: 2
       advertise_mdns: true
     services: []
     dashboard: false

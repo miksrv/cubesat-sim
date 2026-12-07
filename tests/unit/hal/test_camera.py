@@ -53,12 +53,27 @@ class FakePicamera2:
         self.saved: list[str] = []
         self.requests: list[FakeRequest] = []
         self.fail_capture = False
+        #: Every configuration applied, in order, and the encoder runs.
+        self.configurations: list[dict] = []
+        self.recording: tuple | None = None
+        self.recordings = 0
 
     def create_still_configuration(self, **kwargs):
-        return kwargs
+        return {"kind": "still", **kwargs}
+
+    def create_video_configuration(self, **kwargs):
+        return {"kind": "video", **kwargs}
+
+    def start_recording(self, encoder, output) -> None:
+        self.recording = (encoder, output)
+        self.recordings += 1
+
+    def stop_recording(self) -> None:
+        self.recording = None
 
     def configure(self, configuration) -> None:
         self.configuration = configuration
+        self.configurations.append(configuration)
 
     def start(self) -> None:
         self.started = True
@@ -75,6 +90,16 @@ class FakePicamera2:
         return request
 
 
+class FakeEncoder:
+    def __init__(self, bitrate: int) -> None:
+        self.bitrate = bitrate
+
+
+class FakeFileOutput:
+    def __init__(self, sink) -> None:
+        self.sink = sink
+
+
 class FakeTransform:
     def __init__(self, hflip: int = 0, vflip: int = 0) -> None:
         self.hflip = hflip
@@ -89,7 +114,13 @@ def picamera2(monkeypatch):
     picamera2_module.Picamera2 = FakePicamera2
     libcamera_module = types.ModuleType("libcamera")
     libcamera_module.Transform = FakeTransform
+    encoders_module = types.ModuleType("picamera2.encoders")
+    encoders_module.MJPEGEncoder = FakeEncoder
+    outputs_module = types.ModuleType("picamera2.outputs")
+    outputs_module.FileOutput = FakeFileOutput
     monkeypatch.setitem(sys.modules, "picamera2", picamera2_module)
+    monkeypatch.setitem(sys.modules, "picamera2.encoders", encoders_module)
+    monkeypatch.setitem(sys.modules, "picamera2.outputs", outputs_module)
     monkeypatch.setitem(sys.modules, "libcamera", libcamera_module)
     return FakePicamera2
 
@@ -162,6 +193,7 @@ def test_it_configures_a_full_resolution_still_beside_a_preview_stream(picamera2
     device = PiCamera()
     device.probe()
     configuration = picamera2.instances[0].configuration
+    assert configuration["kind"] == "still"
     assert configuration["main"] == {"size": config.PHOTO_RESOLUTION}
     assert configuration["lores"] == {
         "size": camera_module.PREVIEW_SIZE,
@@ -268,3 +300,73 @@ def test_the_overlay_text_is_not_drawn_onto_the_pixels(picamera2, tmp_path, capl
         device.capture(path, overlay="2026-08-24T12:00:00Z NOMINAL mission 42")
     assert path.read_bytes() == b"\xff\xd8\xff\xd9"  # untouched by the caption
     assert "not drawn on it" in caplog.text
+
+
+# ── live video ──────────────────────────────────────────────────────────────
+
+
+def test_a_stream_runs_the_hardware_mjpeg_encoder_at_the_configured_size(picamera2, monkeypatch):
+    monkeypatch.setattr(config, "VIDEO_SIZE", (320, 240))
+    monkeypatch.setattr(config, "VIDEO_FPS", 10)
+    device = PiCamera()
+    frames = []
+    device.start_stream(frames.append)
+    camera = picamera2.instances[0]
+    configuration = camera.configuration
+    assert configuration["kind"] == "video"
+    assert configuration["main"] == {"size": (320, 240)}
+    assert configuration["controls"] == {"FrameRate": 10}
+    # Flipped like a still: the module is upside down in the frame either way.
+    assert (configuration["transform"].hflip, configuration["transform"].vflip) == (1, 1)
+    encoder, output = camera.recording
+    assert encoder.bitrate == camera_module.VIDEO_BITRATE
+    # One JPEG per write reaches the consumer, as bytes.
+    assert output.sink.writable() is True
+    assert output.sink.write(memoryview(b"\xff\xd8\xff\xd9")) == 4
+    assert frames == [b"\xff\xd8\xff\xd9"]
+
+
+def test_a_still_taken_mid_stream_pauses_the_stream_and_resumes_it(picamera2, tmp_path):
+    device = PiCamera()
+    device.start_stream(lambda _frame: None)
+    camera = picamera2.instances[0]
+    photo = device.capture(tmp_path / "still.jpg")
+    assert (photo.width, photo.height) == config.PHOTO_RESOLUTION
+    kinds = [configuration["kind"] for configuration in camera.configurations]
+    assert kinds == ["video", "still", "video"]
+    assert camera.recordings == 2
+    assert camera.recording is not None
+
+
+def test_stopping_a_stream_leaves_the_camera_open_and_stopped(picamera2, tmp_path):
+    device = PiCamera()
+    device.start_stream(lambda _frame: None)
+    device.stop_stream()
+    device.stop_stream()  # idempotent
+    camera = picamera2.instances[0]
+    assert camera.recording is None
+    assert camera.closed is False
+    # The next still reconfigures the same handle rather than opening another.
+    device.capture(tmp_path / "after.jpg")
+    assert len(picamera2.instances) == 1
+    assert camera.configuration["kind"] == "still"
+
+
+def test_stopping_a_stream_that_never_started_touches_nothing(missing_picamera2):
+    PiCamera().stop_stream()
+
+
+def test_closing_mid_stream_stops_the_encoder_first(picamera2):
+    device = PiCamera()
+    device.start_stream(lambda _frame: None)
+    device.close()
+    camera = picamera2.instances[0]
+    assert camera.recording is None
+    assert camera.closed is True
+
+
+def test_a_still_after_a_still_does_not_reconfigure(picamera2, tmp_path):
+    device = PiCamera()
+    device.capture(tmp_path / "a.jpg")
+    device.capture(tmp_path / "b.jpg")
+    assert len(picamera2.instances[0].configurations) == 1

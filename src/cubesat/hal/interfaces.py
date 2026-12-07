@@ -15,6 +15,7 @@ column three services away.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
@@ -249,6 +250,18 @@ class PowerMonitor(Device, Protocol):
 
 class Camera(Device, Protocol):
     def capture(self, path: Path, *, overlay: str | None = None) -> Photo: ...
+    def start_stream(self, on_frame: Callable[[bytes], None]) -> None:
+        """Start encoding video; ``on_frame`` gets one complete JPEG per frame.
+
+        Called from the encoder's own thread. A ``capture`` while streaming must
+        still work: the driver pauses the stream for the still and resumes it.
+        """
+        ...
+
+    def stop_stream(self) -> None:
+        """Stop encoding. Idempotent. The camera may stay open; ``close`` closes it."""
+        ...
+
     def close(self) -> None: ...
 
 

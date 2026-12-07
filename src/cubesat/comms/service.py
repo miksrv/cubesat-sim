@@ -140,7 +140,13 @@ from cubesat.common import profiles as profiles_module
 from cubesat.common.profiles import DownlinkSpec, ProfileConfig, ProfileError
 from cubesat.common.service import Service
 from cubesat.common.states import MissionState, Profile
-from cubesat.common.topics import KIND_PHOTO, STATUS_ERROR, TOPICS
+from cubesat.common.topics import (
+    KIND_PHOTO,
+    RESULT_DONE,
+    RESULT_REFUSED,
+    STATUS_ERROR,
+    TOPICS,
+)
 from cubesat.comms import beacon, compact
 from cubesat.comms.mesh import MeshChannel
 from cubesat.hal import registry
@@ -251,6 +257,10 @@ class CommsService(Service):
         "payload_data",
         "payload_photo",
         "dhs_status",
+        # For ``!sys`` alone (2026-12-06): which network the satellite is on
+        # and its address, so a phone on the mesh can find the dashboard when
+        # the Wi-Fi is exactly what went wrong.
+        "host_status",
     )
 
     def __init__(
@@ -312,6 +322,8 @@ class CommsService(Service):
         self._photo: dict[str, Any] | None = None
         #: From ``dhs_status``. None until DHS opens a mission.
         self._mission_id: Any = None
+        #: ``host_status.network``: the Wi-Fi mode, SSID and address, for ``!sys``.
+        self._network: dict[str, Any] | None = None
         #: Rows recorded so far, same source — what ``!mission`` answers with.
         self._mission_rows: int | None = None
 
@@ -542,6 +554,9 @@ class CommsService(Service):
                 self._on_payload_photo(data)
             elif topic == TOPICS["dhs_status"]:
                 self._on_dhs_status(data)
+            elif topic == TOPICS["host_status"]:
+                network = data.get("network")
+                self._network = network if isinstance(network, dict) else None
 
     def _on_payload_photo(self, data: dict[str, Any]) -> None:
         """Keep five small fields out of a message that carries a whole image.
@@ -557,8 +572,8 @@ class CommsService(Service):
         were extracted from.
 
         Only a ``take_photo`` answer is kept, and that is a positive rule rather
-        than "not a mission frame": a mission photographs itself every 300 s, an
-        ack window is 10 s wide, so roughly one ``!photo`` in thirty would
+        than "not a mission frame": a mission photographs itself every 30 s, an
+        ack window is 10 s wide, so roughly one ``!photo`` in three would
         otherwise be answered with somebody else's frame — a plausible wrong
         number rather than an error, which is the class this project refuses.
         A refusal carries no ``kind`` at all, and it is the half of the answer
@@ -653,10 +668,25 @@ class CommsService(Service):
         if not isinstance(name, str) or name not in HANDLED:
             return
         self.log.info("command %s", name)
+        raw_id = data.get("request_id")
+        request_id = raw_id if isinstance(raw_id, str) else None
         if name == GET_TELEMETRY:
-            self._send_telemetry(data.get("request_id"))
+            self._send_telemetry(request_id)
+            self.report(name, request_id, RESULT_DONE, "snapshot published on comms/data")
+            return
+        refusal = self._set_config(data.get("params"))
+        if refusal is not None:
+            self.report(name, request_id, RESULT_REFUSED, refusal)
+            return
+        state = "on" if self._beacon_requested else "off"
+        if self._beacon_requested and not self._downlink.lora:
+            # The flag is set, and it will take effect in a profile whose
+            # envelope permits LoRa — this one does not. Said, because "beacon
+            # on" answered with silence is the very confusion this topic is for.
+            message = f"beacon {state}, but this profile does not transmit"
         else:
-            self._set_config(data.get("params"))
+            message = f"beacon {state}"
+        self.report(name, request_id, RESULT_DONE, message)
 
     # ── the two commands COMMS answers for ──────────────────────────────────
 
@@ -675,8 +705,10 @@ class CommsService(Service):
             **self.packet(),
         )
 
-    def _set_config(self, params: Any) -> None:
+    def _set_config(self, params: Any) -> str | None:
         """Turn the scheduled beacon off, or back on, in memory only.
+
+        Returns why nothing changed, or None when the flag was applied.
 
         **Turning it off over the radio costs nothing but the schedule.** The
         inbox keeps being polled — that is ``lora_listening``, the profile's
@@ -688,7 +720,7 @@ class CommsService(Service):
         """
         if not isinstance(params, dict):
             self.log.warning("set_comms_config with no params; nothing changed")
-            return
+            return "set_comms_config needs params; nothing changed"
         # ``lora_enabled`` is the name this parameter had until 2026-09-03, and
         # it is accepted for as long as a client that predates the rename might
         # still be sending it: the dashboard build deployed on 2026-09-02 does,
@@ -708,6 +740,7 @@ class CommsService(Service):
             self._downlink.lora,
         )
         self._publish_status()
+        return None
 
     # ── the uplink ──────────────────────────────────────────────────────────
 
@@ -971,6 +1004,30 @@ class CommsService(Service):
         }
         if system.cpu_temperature is not None:
             fields["tc"] = f"{system.cpu_temperature:.1f}"
+        fields.update(self._network_fields())
+        return fields
+
+    def _network_fields(self) -> dict[str, str]:
+        """``wifi=``, ``ssid=`` and ``ip=`` from HOSTD's last word on the radio.
+
+        The answer to "the dashboard does not open — where is it?", asked from a
+        phone on the mesh. An SSID with whitespace in it is left out rather than
+        rewritten: a beacon field may not contain a space, and a name changed to
+        fit is a name nobody will find in a Wi-Fi list.
+        """
+        network = self._network
+        if network is None:
+            return {}
+        fields: dict[str, str] = {}
+        mode = network.get("mode")
+        if isinstance(mode, str):
+            fields["wifi"] = f"{mode}-fb" if mode == "ap" and network.get("fallback") else mode
+        ssid = network.get("ssid")
+        if isinstance(ssid, str) and ssid and not any(char.isspace() for char in ssid):
+            fields["ssid"] = ssid
+        address = network.get("address")
+        if isinstance(address, str) and address:
+            fields["ip"] = address
         return fields
 
     def _position_reply(self) -> dict[str, str]:

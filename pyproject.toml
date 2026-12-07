@@ -54,6 +54,9 @@ where = ["src"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q --strict-markers"
+markers = [
+    "no_contract: publishes toy payloads on purpose; skip the wire-contract check",
+]
 
 [tool.coverage.run]
 source = ["cubesat"]
@@ -89,5 +92,5 @@ warn_redundant_casts = true
 # is nothing to check it against here. It is imported lazily inside hal/i2c.py
 # for exactly that reason.
 [[tool.mypy.overrides]]
-module = ["smbus2", "picamera2", "libcamera", "meshtastic.*", "RPi.*"]
+module = ["smbus2", "picamera2", "picamera2.*", "libcamera", "meshtastic.*", "RPi.*"]
 ignore_missing_imports = true

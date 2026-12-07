@@ -2,11 +2,14 @@ import base64
 import shutil
 import threading
 import time
+from dataclasses import replace
 
 import pytest
 
 from cubesat.common import config
-from cubesat.common.states import MissionState
+from cubesat.common import profiles as profiles_module
+from cubesat.common.profiles import ProfileConfig
+from cubesat.common.states import MissionState, Profile
 from cubesat.common.topics import RETAINED, TOPICS
 from cubesat.payload import camera as camera_module
 from cubesat.payload.camera import BYTES_PER_MB
@@ -15,8 +18,26 @@ from tests.unit.payload.test_camera import BENCH_POSITION, JPEG_BYTES, FakeCamer
 from tests.unit.payload.test_science import BENCH_READING, FakeSensor
 
 
+def profiles_with(*, live_video: bool) -> ProfileConfig:
+    """GROUND and FLIGHT with live video set explicitly, whatever profiles.yaml says."""
+    full = profiles_module.load()
+    return ProfileConfig(
+        default=Profile.GROUND,
+        profiles={
+            Profile.GROUND: replace(full.profiles[Profile.GROUND], live_video=live_video),
+            Profile.FLIGHT: replace(full.profiles[Profile.FLIGHT], live_video=False),
+        },
+    )
+
+
 @pytest.fixture
-def payload(service_factory, monkeypatch, tmp_path):
+def live_video_permitted():
+    """Override in a test module to run the payload fixture with live video on."""
+    return False
+
+
+@pytest.fixture
+def payload(service_factory, monkeypatch, tmp_path, live_video_permitted):
     # The photo root is redirected before the service builds its controller, so
     # a test that takes a photo files it in its own directory and not into the
     # data directory every other test shares.
@@ -26,11 +47,16 @@ def payload(service_factory, monkeypatch, tmp_path):
     scratch = tmp_path / "run" / "photo"
     scratch.mkdir(parents=True)
     monkeypatch.setattr(config, "PHOTO_SCRATCH_DIR", scratch)
-    # Milliseconds rather than the shipped 300 s, and the floor out of the way.
+    # Milliseconds rather than the shipped 30 s, and the floor out of the way.
     monkeypatch.setattr(camera_module, "MIN_MISSION_INTERVAL_SEC", 0.001)
     monkeypatch.setattr(config, "PHOTO_MISSION_INTERVAL_SEC", 0.01)
     sensor, camera = FakeSensor(), FakeCamera()
-    service, client = service_factory(PayloadService, sensor=sensor, camera=camera)
+    service, client = service_factory(
+        PayloadService,
+        sensor=sensor,
+        camera=camera,
+        profiles=profiles_with(live_video=live_video_permitted),
+    )
     yield service, client, sensor, camera
     # A mission now starts photography on its own, so a test that opens one and
     # says nothing more leaves a frame thread running. Stopped here rather than
@@ -378,6 +404,10 @@ def test_a_photo_with_no_mission_open_is_delivered_and_then_deleted(payload, tmp
     # Nothing left behind, in the scratch directory or on the card.
     assert list((tmp_path / "run" / "photo").iterdir()) == []
     assert not (tmp_path / "photos").exists()
+    # And the console is told, in a sentence, on cubesat/command/result.
+    answer = client.last(TOPICS["command_result"])
+    assert (answer["request_id"], answer["status"]) == ("r1", "done")
+    assert answer["message"].endswith("(not filed: no mission open)")
 
 
 def test_a_photo_taken_inside_a_mission_stays_on_the_card(payload, tmp_path):
@@ -435,6 +465,9 @@ def test_a_photo_is_refused_with_a_reason_below_nominal(payload):
     assert message["reason"] == "Photo capture not allowed: mission state is 'LOW_POWER'"
     assert message["request_id"] == "r1"
     assert camera.captures == []
+    answer = client.last(TOPICS["command_result"])
+    assert (answer["status"], answer["reason_code"]) == ("refused", "state")
+    assert answer["message"] == message["reason"]
 
 
 def test_a_photo_is_refused_before_the_mission_state_is_known(payload):
@@ -670,8 +703,8 @@ def test_the_interval_reported_is_the_one_being_used(payload, monkeypatch):
 
 
 def test_a_descent_out_of_nominal_stops_the_series(payload, caplog, monkeypatch):
-    # The frame loop re-asks the gate too, but at the shipped 300 s interval that
-    # would be up to five minutes of a state that wanted the camera off.
+    # The frame loop re-asks the gate too, but at the shipped 30 s interval that
+    # would be up to half a minute of a state that wanted the camera off.
     service, client, _, _ = payload
     monkeypatch.setattr(config, "PHOTO_MISSION_INTERVAL_SEC", 30.0)
     nominal(client)
@@ -849,3 +882,120 @@ def test_a_reconnect_stays_silent_when_nothing_ever_answered(service_factory):
     # The gap is the honest signal: republishing would tell DEPLOY that hardware
     # answered when none of it did.
     assert client.payloads(TOPICS["payload_status"]) == []
+
+
+# ── live video ──────────────────────────────────────────────────────────────
+
+
+@pytest.fixture
+def live_payload(service_factory, monkeypatch, tmp_path):
+    """The payload fixture with live video permitted in GROUND."""
+    monkeypatch.setattr(config, "PHOTOS_DIR", tmp_path / "photos")
+    monkeypatch.setattr(config, "CAMERA_IDLE_CLOSE_SEC", 0.0)
+    sensor, camera = FakeSensor(), FakeCamera()
+    service, client = service_factory(
+        PayloadService, sensor=sensor, camera=camera, profiles=profiles_with(live_video=True)
+    )
+    yield service, client, camera
+    service.on_stop()
+
+
+def watch(service):
+    """One viewer on a thread, through the service's own LiveVideo."""
+    result = {}
+
+    def run():
+        from cubesat.payload.live import Refused
+
+        try:
+            result["ended"] = service._live.serve(lambda _chunk: None)
+        except Refused as exc:
+            result["refused"] = exc.code
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    return result, thread
+
+
+def test_live_video_is_permitted_where_the_profile_says_so(live_payload):
+    service, client, _ = live_payload
+    service.on_start()
+    nominal(client)
+    status = client.last(TOPICS["payload_status"])["live_video"]
+    assert status == {
+        "permitted": True,
+        "active": False,
+        "viewers": 0,
+        "max_session_sec": config.VIDEO_MAX_SESSION_SEC,
+    }
+
+
+def test_live_video_is_not_permitted_where_the_profile_does_not_say_so(payload):
+    service, client, _, _ = payload
+    service.on_start()
+    nominal(client)
+    assert client.last(TOPICS["payload_status"])["live_video"]["permitted"] is False
+    assert service._live_refusal()[1] == "profile"
+
+
+def test_live_video_is_not_permitted_before_the_profile_is_known(live_payload):
+    service, _, _ = live_payload
+    assert service._live_refusal()[1] == "profile"
+
+
+def test_a_profile_this_deployment_does_not_define_permits_no_live_video(live_payload):
+    service, client, _ = live_payload
+    client.deliver(TOPICS["obc_status"], {"status": "NOMINAL", "profile": "MAINTENANCE"})
+    assert service._live_refusal()[1] == "profile"
+
+
+def test_a_descent_ends_live_video_now(live_payload):
+    service, client, camera = live_payload
+    service.on_start()
+    nominal(client)
+    result, thread = watch(service)
+    # The join is announced just after it is counted, from the viewer's thread.
+    assert wait_until(
+        lambda: client.last(TOPICS["payload_status"])["live_video"]["active"] is True
+    )
+
+    nominal(client, MissionState.LOW_POWER)
+
+    thread.join(2)
+    assert result["ended"] == "revoked"
+    status = client.last(TOPICS["payload_status"])["live_video"]
+    assert status["permitted"] is False
+    assert status["active"] is False
+    assert camera.on_frame is None
+
+
+def test_a_switch_to_flight_ends_live_video_now(live_payload):
+    service, client, _ = live_payload
+    service.on_start()
+    nominal(client)
+    result, thread = watch(service)
+    assert wait_until(lambda: service._live.viewers == 1)
+
+    client.deliver(TOPICS["obc_status"], {"status": "NOMINAL", "profile": "FLIGHT"})
+
+    thread.join(2)
+    assert result["ended"] == "revoked"
+
+
+def test_a_camera_that_stops_answering_withdraws_live_video(live_payload):
+    service, client, camera = live_payload
+    service.on_start()
+    nominal(client)
+    camera.fail = True
+    client.deliver(TOPICS["command"], {"command": "take_photo"})
+    assert service._live_refusal()[1] == "camera"
+    assert client.last(TOPICS["payload_status"])["live_video"]["permitted"] is False
+
+
+def test_an_unchanged_permission_is_not_republished(live_payload):
+    service, client, _ = live_payload
+    service.on_start()
+    nominal(client)
+    before = len(client.payloads(TOPICS["payload_status"]))
+    client.deliver(TOPICS["obc_status"], {"status": "NOMINAL", "profile": "GROUND"})
+    assert len(client.payloads(TOPICS["payload_status"])) == before

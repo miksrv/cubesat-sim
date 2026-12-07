@@ -58,6 +58,7 @@ from cubesat.common.profiles import (
 )
 from cubesat.common.service import Service
 from cubesat.common.states import NetworkMode, Profile
+from cubesat.common.topics import RESULT_DONE, RESULT_FAILED
 from cubesat.hostd import executor as executor_module
 from cubesat.hostd.allowlist import DASHBOARD_UNIT, Allowlist, Refused, unit_for
 from cubesat.hostd.control_socket import ControlSocket
@@ -103,6 +104,15 @@ REBOOT = "reboot"
 #: second reset in quick succession needs to find, and the boot-time default
 #: overwriting it would have lost the trip silently.
 BOOT_SETTLED = "boot_settled"
+
+#: The actions a ground command becomes, and the command each one answers on
+#: ``cubesat/command/result``. The rest are OBC's own bookkeeping and nobody at
+#: a console is waiting for them.
+GROUND_COMMANDS = {
+    APPLY_PROFILE: "set_profile",
+    RESTART_SERVICE: "restart_service",
+    REBOOT: "reboot",
+}
 
 #: What a ``request_id`` may look like before it is logged or echoed. It arrives
 #: from a ground client — a browser may publish one — and HOSTD's log is the
@@ -333,25 +343,30 @@ class HostdService(Service):
             ):
                 self.log.warning("dropping a malformed request_id")
                 action = {key: value for key, value in action.items() if key != "request_id"}
-            name = action.get("action")
-            if name == APPLY_PROFILE:
-                return self._apply_profile(action)
-            if name == SET_GOVERNOR:
-                return self._set_governor(action)
-            if name == RESTART_SERVICE:
-                return self._restart_service(action)
-            if name == CLEAR_RESUME:
-                return self._clear_resume()
-            if name == BOOT_SETTLED:
-                return self._boot_settled()
-            if name == POWEROFF:
-                return self._poweroff(action)
-            if name == REBOOT:
-                return self._reboot(action)
-            self.log.error("unknown action %r; nothing was done", name)
-            self._errors = (f"unknown action {name!r}",)
-            self._publish()
-            return self._result(ok=False)
+            result = self._dispatch(action)
+            self._answer(action, ok=bool(result["ok"]))
+            return result
+
+    def _dispatch(self, action: dict[str, Any]) -> dict[str, Any]:
+        name = action.get("action")
+        if name == APPLY_PROFILE:
+            return self._apply_profile(action)
+        if name == SET_GOVERNOR:
+            return self._set_governor(action)
+        if name == RESTART_SERVICE:
+            return self._restart_service(action)
+        if name == CLEAR_RESUME:
+            return self._clear_resume()
+        if name == BOOT_SETTLED:
+            return self._boot_settled()
+        if name == POWEROFF:
+            return self._poweroff(action)
+        if name == REBOOT:
+            return self._reboot(action)
+        self.log.error("unknown action %r; nothing was done", name)
+        self._errors = (f"unknown action {name!r}",)
+        self._publish()
+        return self._result(ok=False)
 
     # ── apply_profile ───────────────────────────────────────────────────────
 
@@ -470,7 +485,12 @@ class HostdService(Service):
             clients = (
                 self._network.client_count() if spec.network.mode is NetworkMode.AP else None
             )
-            self._network_state = replace(self._network_state, clients=clients)
+            # The address is re-read too: a DHCP lease can change under an
+            # unchanged profile, and a stale one sends people to the wrong host.
+            address = (
+                self._network.address() if spec.network.mode is not NetworkMode.OFF else None
+            )
+            self._network_state = replace(self._network_state, clients=clients, address=address)
             return
         state = self._network.apply(spec.network)
         self._network_spec = spec.network
@@ -784,6 +804,35 @@ class HostdService(Service):
             previous=self._previous.as_dict() if self._previous is not None else None,
             boot=self._boot,
         )
+
+    def _answer(self, action: dict[str, Any], *, ok: bool) -> None:
+        """Finish the answer OBC began on ``cubesat/command/result``.
+
+        Only for the three actions a ground command becomes, and only when the
+        action carries the ``request_id`` OBC gave it — OBC mints one for every
+        ground command, so an action without one is OBC acting on its own
+        (a boot, a TTL, a descent) and nobody at a console is waiting for it.
+        Published after the action, so ``done`` means systemd has answered;
+        for a reboot that is the moment the host starts going down, which is
+        the last thing this process will get to say.
+        """
+        command = GROUND_COMMANDS.get(str(action.get("action")))
+        request_id = action.get("request_id")
+        if command is None or not isinstance(request_id, str):
+            return
+        errors = "; ".join(self._errors)
+        if not ok:
+            self.report(command, request_id, RESULT_FAILED, errors or "failed")
+            return
+        if command == "set_profile":
+            message = f"profile {self._achieved.value if self._achieved else '?'} applied"
+        elif command == "restart_service":
+            message = f"{_field(action, 'service')} restarted"
+        else:
+            message = "rebooting now"
+        if errors:
+            message = f"{message} ({errors})"
+        self.report(command, request_id, RESULT_DONE, message)
 
     def _result(self, *, ok: bool) -> dict[str, Any]:
         """The socket's answer. The same facts as ``host_status``, in a reply."""

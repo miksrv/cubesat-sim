@@ -2,6 +2,8 @@ import json
 import threading
 import time
 
+import pytest
+
 from cubesat.common.service import GOODBYE_TIMEOUT_SEC, IDLE_POLL_SEC, Service
 from cubesat.common.states import MissionState, Profile
 from cubesat.common.topics import TOPICS
@@ -75,6 +77,7 @@ def test_a_refused_connection_subscribes_to_nothing(service_factory):
 # ── publishing ───────────────────────────────────────────────────────────────
 
 
+@pytest.mark.no_contract  # a toy payload: this tests the envelope, not a service
 def test_retain_is_decided_by_the_topic_not_the_caller(service_factory):
     service, _ = service_factory(Probe)
     service.publish("eps_status", battery=50)  # retained topic
@@ -84,6 +87,7 @@ def test_retain_is_decided_by_the_topic_not_the_caller(service_factory):
     assert retained[TOPICS["adcs_status"]] is False
 
 
+@pytest.mark.no_contract  # a toy payload: this tests the envelope, not a service
 def test_published_payloads_are_timestamped(service_factory):
     service, client = service_factory(Probe)
     service.publish("adcs_status", roll=1.5)
@@ -92,6 +96,7 @@ def test_published_payloads_are_timestamped(service_factory):
     assert payload["timestamp"] > 0
 
 
+@pytest.mark.no_contract  # a toy payload: this tests the envelope, not a service
 def test_raw_publish_passes_the_payload_through_untouched(service_factory):
     # COMMS relays uplinked commands verbatim; re-serialising them would be a
     # chance to change them.

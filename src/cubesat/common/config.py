@@ -291,6 +291,17 @@ LOG_LEVEL: str = os.getenv("CUBESAT_LOG_LEVEL", _yaml.get("logging", {}).get("le
 # ── Payload ─────────────────────────────────────────────────────────────────
 _camera = _yaml.get("camera", {})
 _science = _yaml.get("science", {})
+_video = _yaml.get("video", {})
+
+#: Live video: where PAYLOAD serves it (loopback only — DASHBOARD proxies it),
+#: at what size and rate, and the two limits that keep a forgotten browser tab
+#: from running the camera all evening. See ``payload/live.py``.
+VIDEO_PORT: int = int(os.getenv("CUBESAT_VIDEO_PORT", _video.get("port", 8091)))
+_vsize = _video.get("size", [640, 480])
+VIDEO_SIZE: tuple[int, int] = (int(_vsize[0]), int(_vsize[1]))
+VIDEO_FPS: int = int(_video.get("fps", 15))
+VIDEO_MAX_SESSION_SEC: float = float(_video.get("max_session_sec", 300))
+VIDEO_MAX_VIEWERS: int = int(_video.get("max_viewers", 3))
 
 _res = _camera.get("resolution", [1920, 1080])
 PHOTO_RESOLUTION: tuple[int, int] = (int(_res[0]), int(_res[1]))
@@ -299,7 +310,7 @@ PHOTO_RESOLUTION: tuple[int, int] = (int(_res[0]), int(_res[1]))
 #: Picamera2 runs its ISP loops continuously and that is SoC heat for nothing
 #: on a satellite that photographs on demand; reopening costs about a second.
 #: 0 disables the idle close and keeps the camera open once first used.
-CAMERA_IDLE_CLOSE_SEC: float = float(_camera.get("idle_close_sec", 60.0))
+CAMERA_IDLE_CLOSE_SEC: float = float(_camera.get("idle_close_sec", 20.0))
 
 #: Free space below which PAYLOAD stops writing images. Paired deliberately with
 #: DHS's retention headroom: the camera's floor and the recorder's horizon are
@@ -310,10 +321,10 @@ PHOTOS_MIN_FREE_MB: int = int(_photos.get("min_free_mb", 512))
 
 #: How often an open mission photographs by itself, in seconds. There is no
 #: ground command for this and no interval on the wire: while a mission is open
-#: the camera fires on this cadence, and it stops when the mission does. 300 s
-#: on foot is a frame every few hundred metres.
+#: the camera fires on this cadence, and it stops when the mission does. 30 s
+#: on foot is a frame every forty metres or so.
 PHOTO_MISSION_INTERVAL_SEC: float = float(
-    os.getenv("PHOTO_MISSION_INTERVAL_SEC", _photos.get("mission_interval_sec", 300.0))
+    os.getenv("PHOTO_MISSION_INTERVAL_SEC", _photos.get("mission_interval_sec", 30.0))
 )
 
 #: SEN0501 board revision, "v1" or "v3". None means the UV index is withheld:

@@ -412,9 +412,7 @@ def test_a_path_that_escapes_the_root_is_refused(dashboard, roots):
     assert refused.value.code == 404
 
 
-def test_a_missing_build_is_said_out_loud_rather_than_served_blank(
-    service_factory, roots, caplog
-):
+def test_a_missing_build_is_said_out_loud_rather_than_served_blank(service_factory, roots, caplog):
     # The build is deployed separately, so an install that skipped that step
     # gets an API that answers and a page that is empty — a puzzle with no clue
     # in it unless the service says so.
@@ -584,11 +582,142 @@ def test_a_browser_that_went_away_mid_response_is_not_a_traceback(dashboard, mon
     # The connection is dropped with nothing written, so urllib sees an empty
     # reply rather than a status — which is exactly what a browser that left
     # would have seen, had it still been there to see it.
-    with caplog.at_level(logging.DEBUG, logger="dashboard.http"), pytest.raises(
-        (urllib.error.URLError, http.client.RemoteDisconnected)
+    with (
+        caplog.at_level(logging.DEBUG, logger="dashboard.http"),
+        pytest.raises((urllib.error.URLError, http.client.RemoteDisconnected)),
     ):
         get(port, "/api/missions")
     assert "client went away" in caplog.text
     assert "Traceback" not in caplog.text
     # Still serving.
     assert get(port, "/")[0] == 200
+
+
+def test_the_wire_contract_is_served_so_a_dashboard_can_check_its_own(dashboard):
+    from cubesat.common.contract import CONTRACT_VERSION
+
+    _, _, port = dashboard
+    body = get_json(port, "/api/contract")
+    assert body["contract_version"] == CONTRACT_VERSION
+    assert body["topics"]["obc_status"]["topic"] == "cubesat/obc/status"
+
+
+def test_the_rest_rows_keep_the_wire_contract(dashboard, recorded):
+    # The MQTT payloads are checked by the whole suite; the two REST shapes the
+    # dashboard decodes are checked here, from a real database file.
+    from cubesat.common import contract
+
+    _, client, port = dashboard
+    for mission in get_json(port, "/api/missions")["missions"]:
+        assert contract.validate(contract.MISSION, mission) == []
+    recording(client, recorded)
+    rows = get_json(port, "/api/telemetry")["records"]
+    assert rows
+    for row in rows:
+        assert contract.validate(contract.REST_TELEMETRY_ROW, row) == []
+
+
+def test_the_live_ring_rows_keep_the_wire_contract(dashboard):
+    from cubesat.common import contract
+
+    _, client, port = dashboard
+    row = {key: None for key in contract.TELEMETRY_ROW["properties"]}
+    client.deliver(TOPICS["dhs_telemetry"], {"row": {**row, "timestamp": "2026-12-06T10:00:00Z"}})
+    (row,) = get_json(port, "/api/telemetry")["records"]
+    assert contract.validate(contract.REST_TELEMETRY_ROW, row) == []
+
+
+# ── live video, proxied from PAYLOAD ────────────────────────────────────────
+
+
+class Upstream:
+    """A stand-in for PAYLOAD's loopback stream: answers /stream as told."""
+
+    def __init__(self, status=200, body=b"", content_type="multipart/x-mixed-replace; boundary=f",
+                 stall=0.0):
+        import http.server
+        import threading
+
+        upstream = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_GET(self):  # noqa: N802
+                upstream.paths.append(self.path)
+                self.send_response(status)
+                self.send_header("Content-Type", content_type)
+                if status != 200:
+                    self.send_header("Content-Length", str(len(body)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(body)
+                self.wfile.flush()
+                if stall:
+                    import time
+
+                    time.sleep(stall)
+
+            def log_message(self, *_args):
+                pass
+
+        self.paths: list[str] = []
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.server.daemon_threads = True
+        self.port = self.server.server_address[1]
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+def test_live_video_is_carried_from_payload_unchanged(dashboard, monkeypatch):
+    frame = b"--f\r\nContent-Type: image/jpeg\r\nContent-Length: 4\r\n\r\n\xff\xd8\xff\xd9\r\n"
+    upstream = Upstream(body=frame)
+    monkeypatch.setattr(config, "VIDEO_PORT", upstream.port)
+    try:
+        status, headers, body = get(dashboard[2], "/api/video")
+    finally:
+        upstream.close()
+    assert status == 200
+    assert headers["Content-Type"] == "multipart/x-mixed-replace; boundary=f"
+    assert body == frame
+    assert upstream.paths == ["/stream"]
+
+
+def test_a_refusal_from_payload_is_passed_on_as_it_came(dashboard, monkeypatch):
+    refusal = json.dumps({"error": "not in FLIGHT", "reason_code": "profile"}).encode()
+    upstream = Upstream(status=403, body=refusal, content_type="application/json")
+    monkeypatch.setattr(config, "VIDEO_PORT", upstream.port)
+    try:
+        with pytest.raises(urllib.error.HTTPError) as error:
+            get(dashboard[2], "/api/video")
+    finally:
+        upstream.close()
+    assert error.value.code == 403
+    assert json.loads(error.value.read())["reason_code"] == "profile"
+
+
+def test_no_payload_listening_is_unavailable_and_says_why(dashboard, monkeypatch):
+    monkeypatch.setattr(config, "VIDEO_PORT", free_port())
+    with pytest.raises(urllib.error.HTTPError) as error:
+        get(dashboard[2], "/api/video")
+    assert error.value.code == 503
+    assert "payload service is not running" in json.loads(error.value.read())["error"]
+
+
+def test_a_payload_that_goes_silent_ends_the_stream(dashboard, monkeypatch, caplog):
+    from cubesat.dashboard import http as http_module
+
+    monkeypatch.setattr(http_module, "VIDEO_UPSTREAM_TIMEOUT_SEC", 0.2)
+    upstream = Upstream(body=b"--f\r\n", stall=1.0)
+    monkeypatch.setattr(config, "VIDEO_PORT", upstream.port)
+    try:
+        with caplog.at_level(logging.WARNING, logger="dashboard.http"):
+            status, _, body = get(dashboard[2], "/api/video")
+    finally:
+        upstream.close()
+    assert status == 200
+    assert body == b"--f\r\n"
+    assert "payload stopped sending" in caplog.text

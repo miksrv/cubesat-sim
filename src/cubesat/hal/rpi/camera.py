@@ -44,12 +44,27 @@ Picamera2 may adjust a request to something the sensor supports, and the
 back out of the live configuration would be more truthful, but the attribute
 that holds it is not in our documentation, and guessing at a library API in
 order to look precise is how a plausible wrong number gets published.
+
+Live video (2026-12-06)
+-----------------------
+
+``start_stream`` reconfigures the same handle for video and runs Picamera2's
+``MJPEGEncoder`` — the Pi's hardware JPEG encoder, so the CPU does not pay for
+it — into a sink that hands each frame to PAYLOAD. A still taken while
+streaming stops the encoder, switches to the still configuration, captures,
+and switches back. All of that was tried on the satellite before it was written
+down here (2026-12-06): 640 × 480 at 15 fps came out at 15.1 fps and about
+11 kB a frame, the mid-stream still took 0.68 s and the stream resumed. That
+``FileOutput`` receives exactly one JPEG per ``write`` was observed there too,
+not read in the library's documentation.
 """
 
 from __future__ import annotations
 
+import io
 import logging
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -72,8 +87,29 @@ FLIP_HORIZONTAL = 1
 FLIP_VERTICAL = 1
 
 
+#: The video stream's bitrate ceiling for the MJPEG encoder. 15 fps at the
+#: measured ~11 kB a frame is ~1.4 Mbit/s, so this is headroom, not a squeeze.
+VIDEO_BITRATE = 3_000_000
+
+
 class CameraError(OSError):
     """The camera could not be opened or a capture failed."""
+
+
+class _FrameSink(io.BufferedIOBase):
+    """What the encoder writes into: one JPEG per ``write``, passed straight on."""
+
+    def __init__(self, on_frame: Callable[[bytes], None]) -> None:
+        super().__init__()
+        self._on_frame = on_frame
+
+    def writable(self) -> bool:
+        return True
+
+    def write(self, data: Any) -> int:
+        frame = bytes(data)
+        self._on_frame(frame)
+        return len(frame)
 
 
 class PiCamera:
@@ -92,11 +128,17 @@ class PiCamera:
         #: only installs on a Pi; the protocol this driver satisfies is what is
         #: actually checked.
         self._camera: Any = None
+        #: Which configuration the handle is running: "still", "video" or None
+        #: (open but stopped, or not open at all).
+        self._mode: str | None = None
+        #: The stream's sink while one is wanted, kept so a still can pause the
+        #: stream and resume it into the same consumer.
+        self._sink: _FrameSink | None = None
 
     # ── lifetime ────────────────────────────────────────────────────────────
 
-    def _open(self) -> Any:
-        """The live Picamera2 handle, opening and configuring it on first use.
+    def _handle(self) -> Any:
+        """The Picamera2 handle, created on first use and not yet configured.
 
         Deferred rather than done in ``__init__`` so that constructing the
         driver — which the registry does before anything has decided to take a
@@ -106,33 +148,83 @@ class PiCamera:
         if self._camera is not None:
             return self._camera
         try:
-            from libcamera import Transform
             from picamera2 import Picamera2
         except ImportError as exc:
             raise CameraError(
                 "picamera2 is not installed, so there is no camera here. "
                 "Set CUBESAT_MOCK_HARDWARE=1 to run without hardware."
             ) from exc
+        self._camera = Picamera2()
+        return self._camera
 
-        camera = Picamera2()
+    def _transform(self) -> Any:
+        from libcamera import Transform
+
+        return Transform(hflip=FLIP_HORIZONTAL, vflip=FLIP_VERTICAL)
+
+    def _halt(self) -> None:
+        """Stop whatever the handle is running, leaving it open."""
+        if self._mode == "video":
+            self._camera.stop_recording()
+        elif self._mode == "still":
+            self._camera.stop()
+        self._mode = None
+
+    def _open(self) -> Any:
+        """The live handle in the still configuration, switching to it if needed."""
+        camera = self._handle()
+        if self._mode == "still":
+            return camera
+        self._halt()
         camera.configure(
             camera.create_still_configuration(
                 main={"size": self._still_size},
                 lores={"size": self._preview_size, "format": PREVIEW_FORMAT},
-                transform=Transform(hflip=FLIP_HORIZONTAL, vflip=FLIP_VERTICAL),
+                transform=self._transform(),
             )
         )
         camera.start()
-        self._camera = camera
+        self._mode = "still"
         logger.info("camera opened at %dx%d", *self._still_size)
         return camera
+
+    def _record(self) -> None:
+        """Switch the handle to video and run the encoder into the sink."""
+        from picamera2.encoders import MJPEGEncoder
+        from picamera2.outputs import FileOutput
+
+        camera = self._handle()
+        self._halt()
+        camera.configure(
+            camera.create_video_configuration(
+                main={"size": config.VIDEO_SIZE},
+                transform=self._transform(),
+                controls={"FrameRate": config.VIDEO_FPS},
+            )
+        )
+        camera.start_recording(MJPEGEncoder(bitrate=VIDEO_BITRATE), FileOutput(self._sink))
+        self._mode = "video"
+        logger.info("video started at %dx%d, %d fps", *config.VIDEO_SIZE, config.VIDEO_FPS)
+
+    def start_stream(self, on_frame: Callable[[bytes], None]) -> None:
+        self._sink = _FrameSink(on_frame)
+        self._record()
+
+    def stop_stream(self) -> None:
+        if self._sink is None:
+            return
+        self._sink = None
+        if self._mode == "video":
+            self._halt()
+            logger.info("video stopped")
 
     def close(self) -> None:
         """Give the sensor back. Idempotent, because shutdown paths overlap."""
         if self._camera is None:
             return
+        self._sink = None
+        self._halt()
         camera, self._camera = self._camera, None
-        camera.stop()
         camera.close()
         logger.info("camera closed")
 
@@ -175,5 +267,8 @@ class PiCamera:
             request.save("main", str(path))
         finally:
             request.release()
+            if self._sink is not None:
+                # A still taken mid-stream: the viewer gets their video back.
+                self._record()
         width, height = self._still_size
         return Photo(path=path, width=width, height=height, taken_at=taken_at)

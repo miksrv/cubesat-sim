@@ -10,6 +10,36 @@ import json
 from dataclasses import dataclass
 from typing import Any
 
+from cubesat.common import contract
+from cubesat.common.topics import TOPICS
+
+#: Topic string -> TOPICS key, for the topics the contract covers.
+_CONTRACT_KEYS = {topic: key for key, topic in TOPICS.items() if key != "host_command"}
+
+#: Every published payload that broke the wire contract, collected rather than
+#: raised: services catch broadly on purpose, and an AssertionError raised from
+#: inside one would be logged and swallowed. ``tests/conftest.py`` empties this
+#: around each test and fails the test if anything landed in it.
+CONTRACT_VIOLATIONS: list[str] = []
+#: Off for the few tests that publish toy payloads on purpose (the Service base
+#: class's own tests); set per test from the ``no_contract`` marker.
+CONTRACT_CHECK = {"enabled": True}
+
+
+def check_contract(topic: str, payload: str) -> None:
+    key = _CONTRACT_KEYS.get(topic)
+    if key is None or not CONTRACT_CHECK["enabled"]:
+        return
+    if payload == "" and key == "payload_photo":
+        return  # clearing the retained frame — see topics.py
+    try:
+        data = json.loads(payload)
+    except ValueError:
+        CONTRACT_VIOLATIONS.append(f"{topic}: not JSON: {payload[:80]!r}")
+        return
+    for error in contract.validate(contract.schema_for(key), data):
+        CONTRACT_VIOLATIONS.append(f"{topic}: {error}")
+
 
 @dataclass
 class Published:
@@ -72,6 +102,7 @@ class FakeMqttClient:
     # ── the paho surface the Service base class uses ────────────────────────
 
     def publish(self, topic, payload, qos=0, retain=False):
+        check_contract(topic, payload)
         self.published.append(Published(topic, payload, qos, retain))
         return _MessageInfo(self)
 

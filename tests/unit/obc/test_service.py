@@ -1533,3 +1533,89 @@ def test_a_profile_arriving_in_critical_does_not_deploy(obc):
 
     assert service.mission.state is MissionState.CRITICAL
     assert service._deploy is None
+
+
+# ── command results ─────────────────────────────────────────────────────────
+
+
+def answers(client):
+    return client.payloads(TOPICS["command_result"])
+
+
+def test_a_profile_request_is_accepted_and_relayed_with_the_same_id(obc):
+    service, client, _ = obc
+    bring_up(service, client)
+    command(client, "set_profile", request_id="ui-1", params={"profile": "FLIGHT"})
+    [answer] = answers(client)
+    assert (answer["service"], answer["status"]) == ("obc", "accepted")
+    assert answer["message"] == "asking HOSTD for FLIGHT"
+    assert host_actions(client, "apply_profile")[-1]["request_id"] == "ui-1"
+
+
+def test_an_unknown_profile_is_refused_with_the_reason(obc):
+    service, client, _ = obc
+    bring_up(service, client)
+    command(client, "set_profile", request_id="ui-2", params={"profile": "orbit"})
+    [answer] = answers(client)
+    assert answer["status"] == "refused"
+    assert "orbit" in answer["message"].lower()
+
+
+def test_a_profile_request_with_no_name_is_refused(obc):
+    service, client, _ = obc
+    bring_up(service, client)
+    command(client, "set_profile", request_id="ui-3")
+    assert answers(client)[0]["message"] == "set_profile needs a profile name"
+
+
+def test_a_command_without_an_id_is_given_one(obc):
+    # So OBC's "accepted" and HOSTD's outcome can be paired by whoever watches.
+    service, client, _ = obc
+    bring_up(service, client)
+    command(client, "restart_service", params={"service": "adcs"})
+    [answer] = answers(client)
+    assert answer["request_id"].startswith("obc-")
+    assert host_actions(client, "restart_service")[-1]["request_id"] == answer["request_id"]
+    assert answer["message"] == "asking HOSTD to restart adcs"
+
+
+def test_a_restart_with_no_service_is_refused(obc):
+    service, client, _ = obc
+    bring_up(service, client)
+    command(client, "restart_service", request_id="ui-4")
+    assert answers(client)[0]["status"] == "refused"
+
+
+def test_safe_and_recover_say_which_way_the_state_moved(obc):
+    service, client, _ = obc
+    bring_up(service, client)
+    command(client, "safe_mode", request_id="ui-5")
+    command(client, "safe_mode", request_id="ui-6")
+    command(client, "recover", request_id="ui-7")
+    command(client, "recover", request_id="ui-8")
+    said = [(a["status"], a["message"]) for a in answers(client)]
+    assert said[0] == ("done", "mission state NOMINAL → SAFE")
+    assert said[1] == ("done", "already in SAFE; latched until recover")
+    assert said[2][0] == "done" and said[2][1].startswith("mission state SAFE → ")
+    assert said[3][0] == "refused" and said[3][1].startswith("nothing to recover from")
+
+
+def test_safe_refused_by_the_machine_says_from_where(obc, monkeypatch):
+    service, client, _ = obc
+    bring_up(service, client)
+    monkeypatch.setattr(service, "_enter_safe", lambda *_a, **_k: False)
+    command(client, "safe_mode", request_id="ui-9")
+    assert answers(client)[0] == {
+        **answers(client)[0],
+        "status": "refused",
+        "message": "SAFE is not reachable from NOMINAL",
+    }
+
+
+def test_a_reboot_is_accepted_once(obc, timers):
+    service, client, _ = obc
+    bring_up(service, client)
+    command(client, "reboot", request_id="ui-10")
+    command(client, "reboot", request_id="ui-11")
+    said = [(a["request_id"], a["status"]) for a in answers(client)]
+    assert said == [("ui-10", "accepted"), ("ui-11", "refused")]

@@ -95,6 +95,10 @@ class ProfileMachine:
         #: recorded in the mission row — see ``resume.py``.
         self.start_reason: str = resume_rule.START_COMMAND
 
+        #: Why the last ``request`` was refused, in a sentence for the ground;
+        #: None after one that was sent.
+        self.refusal: str | None = None
+
         self._requested: Profile | None = None
         self._requested_label: str | None = None
         self._requested_ttl: float | None = None
@@ -151,7 +155,9 @@ class ProfileMachine:
             spec = self._config.get(profile)
         except ProfileError as exc:
             self.log.error("refusing profile request: %s", exc)
+            self.refusal = str(exc)
             return False
+        self.refusal = None
 
         self._requested = spec.name
         self._requested_label = mission_label

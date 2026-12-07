@@ -114,9 +114,7 @@ def test_an_access_point_whose_ssid_cannot_be_read_reports_a_null_one():
     # answer the query. The AP is genuinely up, so the mode is "ap"; the name is
     # withheld rather than guessed from the connection's own name, which is not
     # the same string and need not resemble it.
-    network, _ = build(
-        outputs={("iw",): TWO_STATIONS}, fails=[SSID_QUERY]
-    )
+    network, _ = build(outputs={("iw",): TWO_STATIONS}, fails=[SSID_QUERY])
     state = network.apply(NetworkSpec(mode=NetworkMode.AP, connection=AP_CONNECTION))
     assert state.mode == "ap"
     assert state.ssid is None
@@ -174,9 +172,7 @@ def test_an_access_point_that_does_not_come_up_leaves_the_mode_unknown():
 def test_mdns_that_will_not_start_is_an_error_but_not_a_wrong_mode():
     # The radio is exactly where it was asked to be; avahi is missing.
     network, _ = build(fails=[("systemctl", "start", MDNS_UNIT)])
-    state = network.apply(
-        NetworkSpec(mode=NetworkMode.CLIENT, advertise_mdns=True)
-    )
+    state = network.apply(NetworkSpec(mode=NetworkMode.CLIENT, advertise_mdns=True))
     assert state.mode == "client"
     assert MDNS_UNIT in state.errors[0]
 
@@ -216,115 +212,207 @@ def test_a_refused_mdns_stop_is_as_quiet_as_a_failed_one():
     assert network.apply(NetworkSpec(mode=NetworkMode.CLIENT)).errors == ()
 
 
-def test_the_published_network_object_is_the_four_documented_fields():
-    state = NetworkState(mode="ap", ssid="cubesat", clients=2, errors=("x",), fallback=True)
-    assert state.as_dict() == {"mode": "ap", "ssid": "cubesat", "clients": 2, "fallback": True}
+def test_the_published_network_object_is_the_five_documented_fields():
+    state = NetworkState(
+        mode="ap", ssid="cubesat", clients=2, errors=("x",), fallback=True, address="192.168.66.1"
+    )
+    assert state.as_dict() == {
+        "mode": "ap",
+        "ssid": "cubesat",
+        "clients": 2,
+        "fallback": True,
+        "address": "192.168.66.1",
+    }
 
 
 # ── a client that falls back to being the network ───────────────────────────
 
 STATE_QUERY = ("nmcli", "-g", "GENERAL.STATE", "device", "show")
-FALLBACK = NetworkSpec(mode=NetworkMode.CLIENT, fallback=AP_CONNECTION, fallback_after_sec=10.0)
+LIST_QUERY = ("nmcli", "-t", "-f", "NAME,TYPE", "connection", "show")
+MODE_QUERY = ("nmcli", "-g", "802-11-wireless.mode", "connection", "show")
+FALLBACK = NetworkSpec(mode=NetworkMode.CLIENT, fallback=AP_CONNECTION, fallback_attempts=2)
+SAVED = (
+    "home:802-11-wireless\n"
+    "lo:loopback\n"
+    "work\\:guest:802-11-wireless\n"
+    "eth0:802-3-ethernet\n"
+    f"{AP_CONNECTION}:802-11-wireless\n"
+    "Hotspot:802-11-wireless\n"
+)
 
 
-class FakeTime:
-    """A monotonic clock that only moves when the code sleeps."""
-
-    def __init__(self) -> None:
-        self.now = 0.0
-        self.sleeps: list[float] = []
-
-    def clock(self) -> float:
-        return self.now
-
-    def sleep(self, seconds: float) -> None:
-        self.sleeps.append(seconds)
-        self.now += seconds
+def join_call(name):
+    return ("nmcli", "--wait", "30", "connection", "up", name, "ifname", "wlan0")
 
 
-def build_timed(**kwargs):
-    executor = ScriptedExecutor(**kwargs)
-    time = FakeTime()
-    network = Network(executor, Allowlist(), clock=time.clock, sleep=time.sleep)
-    return network, executor, time
+def joins(executor):
+    return [call[5] for call in executor.calls if call[:3] == ("nmcli", "--wait", "30")]
 
 
 def raised_ap(executor) -> bool:
     return any(call[:3] == ("nmcli", "connection", "up") for call in executor.calls)
 
 
+class Joinable(ScriptedExecutor):
+    """NetworkManager on a site where only ``reachable`` is in range.
+
+    The device reads connected only after a successful ``connection up``, and
+    each saved connection answers with its own mode.
+    """
+
+    def __init__(self, *, reachable=(), listing=SAVED, modes=None, **kwargs):
+        super().__init__(**kwargs)
+        self.reachable = set(reachable)
+        self.listing = listing
+        self.modes = modes or {}
+        self.connected = False
+
+    def run(self, argv, *, timeout=0):
+        from cubesat.hostd.executor import Result
+
+        command = tuple(str(part) for part in argv)
+        if command[:5] == STATE_QUERY:
+            self.calls.append(command)
+            state = "100 (connected)" if self.connected else "30 (disconnected)"
+            return Result(command, 0, state + "\n")
+        if command == LIST_QUERY and self.listing is not None:
+            self.calls.append(command)
+            return Result(command, 0, self.listing)
+        if command[:5] == MODE_QUERY:
+            self.calls.append(command)
+            return Result(command, 0, self.modes.get(command[5], "infrastructure") + "\n")
+        if command[:3] == ("nmcli", "--wait", "30"):
+            self.calls.append(command)
+            if command[5] in self.reachable:
+                self.connected = True
+                return Result(command, 0, "")
+            return Result(command, 4, "", "The Wi-Fi network could not be found")
+        return super().run(argv, timeout=timeout)
+
+
 def test_a_client_already_on_a_network_never_raises_its_access_point():
-    network, executor, time = build_timed(outputs={STATE_QUERY: "100 (connected)\n"})
-    state = network.apply(FALLBACK)
+    executor = Joinable()
+    executor.connected = True
+    state = Network(executor, Allowlist()).apply(FALLBACK)
 
     assert state.mode == "client"
     assert state.fallback is False
     assert not raised_ap(executor)
-    # Asked once, answered at once: no poll interval spent on the happy path.
-    assert time.sleeps == []
+    # Asked once, answered at once: no saved network is touched.
+    assert joins(executor) == []
 
 
-def test_a_client_that_joins_during_the_window_stays_a_client():
-    answers = iter(["30 (disconnected)\n", "70 (connecting)\n", "100 (connected)\n"])
-
-    class Joining(ScriptedExecutor):
-        def run(self, argv, *, timeout=0):
-            if tuple(argv[:5]) == STATE_QUERY:
-                from cubesat.hostd.executor import Result
-
-                self.calls.append(tuple(argv))
-                return Result(tuple(argv), 0, next(answers))
-            return super().run(argv, timeout=timeout)
-
-    executor = Joining()
-    time = FakeTime()
-    state = Network(executor, Allowlist(), clock=time.clock, sleep=time.sleep).apply(FALLBACK)
+def test_saved_networks_are_tried_by_name_until_one_joins(caplog):
+    executor = Joinable(reachable={"work:guest"})
+    with caplog.at_level("INFO"):
+        state = Network(executor, Allowlist()).apply(FALLBACK)
 
     assert state.mode == "client"
     assert not raised_ap(executor)
-    assert len(time.sleeps) == 2
+    # Home first, then work; the colon in a name survives nmcli's escaping.
+    assert joins(executor) == ["home", "work:guest"]
+    assert "could not join 'home'" in caplog.text
+    assert "joined 'work:guest'" in caplog.text
 
 
-def test_no_network_within_the_window_raises_the_fallback_access_point(caplog):
-    network, executor, time = build_timed(
-        outputs={
-            STATE_QUERY: "30 (disconnected)\n",
-            SSID_QUERY: "cubesat\n",
-            ("iw",): TWO_STATIONS,
-        }
-    )
+def test_every_saved_network_is_tried_twice_before_the_access_point(caplog):
+    executor = Joinable(outputs={SSID_QUERY: "CubeSat\n", ("iw",): TWO_STATIONS})
     with caplog.at_level("WARNING"):
-        state = network.apply(FALLBACK)
+        state = Network(executor, Allowlist()).apply(FALLBACK)
 
+    assert joins(executor) == ["home", "work:guest", "home", "work:guest"]
     assert state.mode == "ap"
     assert state.fallback is True
-    assert state.ssid == "cubesat"
+    assert state.ssid == "CubeSat"
     assert state.clients == 2
     assert state.errors == ()
     assert ("nmcli", "connection", "up", AP_CONNECTION, "ifname", "wlan0") in executor.calls
-    # The window was waited out, and no longer.
-    assert time.now >= FALLBACK.fallback_after_sec
-    assert time.now < FALLBACK.fallback_after_sec + 2.0 + 0.001
     assert "raising access point" in caplog.text
 
 
+def test_the_number_of_rounds_comes_from_the_profile():
+    executor = Joinable(outputs={SSID_QUERY: "CubeSat\n", ("iw",): ""})
+    spec = NetworkSpec(mode=NetworkMode.CLIENT, fallback=AP_CONNECTION, fallback_attempts=1)
+    Network(executor, Allowlist()).apply(spec)
+    assert joins(executor) == ["home", "work:guest"]
+
+
+def test_an_access_point_connection_is_never_joined_as_a_network():
+    executor = Joinable(
+        listing="home:802-11-wireless\nparty:802-11-wireless\n",
+        modes={"party": "ap"},
+        outputs={SSID_QUERY: "CubeSat\n", ("iw",): ""},
+    )
+    Network(executor, Allowlist()).apply(FALLBACK)
+    assert joins(executor) == ["home", "home"]
+
+
+def test_a_connection_whose_mode_cannot_be_read_is_still_tried():
+    executor = Joinable(
+        listing="home:802-11-wireless\n",
+        fails=[MODE_QUERY],
+        outputs={SSID_QUERY: "CubeSat\n", ("iw",): ""},
+    )
+    Network(executor, Allowlist()).apply(FALLBACK)
+    assert joins(executor) == ["home", "home"]
+
+
+def test_no_saved_network_raises_the_access_point_at_once(caplog):
+    executor = Joinable(listing="lo:loopback\n", outputs={SSID_QUERY: "CubeSat\n", ("iw",): ""})
+    with caplog.at_level("WARNING"):
+        state = Network(executor, Allowlist()).apply(FALLBACK)
+    assert joins(executor) == []
+    assert state.mode == "ap"
+    assert "no saved Wi-Fi network" in caplog.text
+
+
+def test_an_unreadable_connection_list_counts_as_no_saved_network(caplog):
+    executor = Joinable(
+        listing=None, fails=[LIST_QUERY], outputs={SSID_QUERY: "CubeSat\n", ("iw",): ""}
+    )
+    with caplog.at_level("ERROR"):
+        state = Network(executor, Allowlist()).apply(FALLBACK)
+    assert state.fallback is True
+    assert "could not list saved connections" in caplog.text
+
+
+def test_a_join_that_reports_success_without_connecting_does_not_count():
+    class Liar(Joinable):
+        def run(self, argv, *, timeout=0):
+            result = super().run(argv, timeout=timeout)
+            self.connected = False
+            return result
+
+    executor = Liar(
+        reachable={"home"},
+        listing="home:802-11-wireless\n",
+        outputs={SSID_QUERY: "CubeSat\n", ("iw",): ""},
+    )
+    assert Network(executor, Allowlist()).apply(FALLBACK).fallback is True
+
+
 def test_a_failed_state_query_counts_as_not_connected():
-    network, executor, _ = build_timed(
-        fails=[STATE_QUERY], outputs={SSID_QUERY: "cubesat\n", ("iw",): ""}
+    network, executor = build(
+        fails=[STATE_QUERY], outputs={LIST_QUERY: "", SSID_QUERY: "cubesat\n", ("iw",): ""}
     )
     assert network.apply(FALLBACK).mode == "ap"
 
 
 def test_an_unreadable_state_counts_as_not_connected():
-    network, _, _ = build_timed(
-        outputs={STATE_QUERY: "connected\n", SSID_QUERY: "cubesat\n", ("iw",): ""}
+    network, _ = build(
+        outputs={
+            STATE_QUERY: "connected\n",
+            LIST_QUERY: "",
+            SSID_QUERY: "cubesat\n",
+            ("iw",): "",
+        }
     )
     assert network.apply(FALLBACK).fallback is True
 
 
 def test_a_fallback_access_point_that_does_not_come_up_is_an_error():
-    network, _, _ = build_timed(
-        outputs={STATE_QUERY: "30 (disconnected)\n"},
+    network, _ = build(
+        outputs={STATE_QUERY: "30 (disconnected)\n", LIST_QUERY: ""},
         fails=[("nmcli", "connection", "up")],
     )
     state = network.apply(FALLBACK)
@@ -334,17 +422,59 @@ def test_a_fallback_access_point_that_does_not_come_up_is_an_error():
     assert any("connection up" in error for error in state.errors)
 
 
-def test_a_client_without_a_fallback_does_not_wait_at_all():
-    network, executor, time = build_timed(outputs={STATE_QUERY: "30 (disconnected)\n"})
+def test_a_client_without_a_fallback_tries_nothing_itself():
+    network, executor = build(outputs={STATE_QUERY: "30 (disconnected)\n"})
     state = network.apply(NetworkSpec(mode=NetworkMode.CLIENT))
 
     assert state.mode == "client"
     assert not any(call[:5] == STATE_QUERY for call in executor.calls)
-    assert time.sleeps == []
+    assert joins(executor) == []
 
 
 def test_the_mock_host_reports_itself_connected():
-    # Otherwise every apply of GROUND on a laptop would sit out the whole
-    # window and raise a pretend access point.
+    # Otherwise every apply of GROUND on a laptop would walk the saved
+    # networks and raise a pretend access point.
     network = Network(RecordingExecutor(), Allowlist())
     assert network.apply(FALLBACK).mode == "client"
+
+
+ADDRESS_QUERY = ("nmcli", "-g", "IP4.ADDRESS", "device", "show")
+JOINED_QUERY = ("nmcli", "-g", "GENERAL.CONNECTION", "device", "show")
+
+
+def test_a_client_reports_which_network_it_joined_and_its_address():
+    # Until 2026-12-06 a client reported no SSID, so the page could not say
+    # which of the known networks the satellite was on.
+    network, _ = build(
+        outputs={
+            JOINED_QUERY: "netplan-wlan0-Home\\:5G\n",
+            SSID_QUERY: "Home:5G\n",
+            ADDRESS_QUERY: "10.10.0.62/24 | 10.10.0.99/24\n",
+        }
+    )
+    state = network.apply(NetworkSpec(mode=NetworkMode.CLIENT))
+    assert state.ssid == "Home:5G"
+    assert state.address == "10.10.0.62"
+    assert state.as_dict()["address"] == "10.10.0.62"
+
+
+def test_an_access_point_reports_its_own_address():
+    network, _ = build(
+        outputs={("iw",): TWO_STATIONS, SSID_QUERY: "CubeSat\n", ADDRESS_QUERY: "192.168.66.1/24\n"}
+    )
+    state = network.apply(NetworkSpec(mode=NetworkMode.AP, connection=AP_CONNECTION))
+    assert state.address == "192.168.66.1"
+
+
+def test_an_address_that_cannot_be_read_is_withheld():
+    network, _ = build(fails=[ADDRESS_QUERY, JOINED_QUERY])
+    state = network.apply(NetworkSpec(mode=NetworkMode.CLIENT))
+    assert state.address is None
+    assert state.ssid is None
+
+
+def test_a_radio_that_is_off_has_no_address_to_report():
+    network, executor = build(outputs={ADDRESS_QUERY: "10.10.0.62/24\n"})
+    state = network.apply(NetworkSpec(mode=NetworkMode.OFF))
+    assert state.address is None
+    assert ADDRESS_QUERY not in [tuple(call[:5]) for call in executor.calls]

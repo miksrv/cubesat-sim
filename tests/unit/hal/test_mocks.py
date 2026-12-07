@@ -233,3 +233,23 @@ def test_readings_serialise_to_flat_dicts():
     assert set(MockGnss().read().as_dict()) == {
         "lat", "lon", "alt", "speed", "fix", "satellites"
     }
+
+
+def test_the_mock_camera_streams_a_valid_jpeg_until_stopped():
+    import threading
+
+    camera = MockCamera()
+    frames: list[bytes] = []
+    got = threading.Event()
+
+    def on_frame(frame: bytes) -> None:
+        frames.append(frame)
+        got.set()
+
+    camera.start_stream(on_frame)
+    assert got.wait(2)
+    camera.close()  # stops the stream too
+    count = len(frames)
+    assert frames[0].startswith(b"\xff\xd8")
+    camera.stop_stream()  # idempotent
+    assert len(frames) <= count + 1

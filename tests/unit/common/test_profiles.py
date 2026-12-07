@@ -57,11 +57,17 @@ def test_ground_shows_the_satellite_and_records_nothing():
     assert ground.mission is MissionMode.ACTIVE
 
 
+def test_only_ground_offers_live_video():
+    # It needs the dashboard, and the field and the bench have none.
+    cfg = profiles.load()
+    assert {name for name, spec in cfg.profiles.items() if spec.live_video} == {Profile.GROUND}
+
+
 def test_ground_joins_a_network_and_falls_back_to_its_own():
     net = profiles.load().get(Profile.GROUND).network
     assert net.mode is NetworkMode.CLIENT
     assert net.fallback
-    assert net.fallback_after_sec > 0
+    assert net.fallback_attempts == 2
 
 
 def test_maintenance_keeps_ground_s_network_so_the_access_point_survives_it():
@@ -123,7 +129,8 @@ def test_minimal_profile_gets_documented_defaults(tmp_path):
     assert spec.ttl_minutes is None
     assert spec.dashboard is False
     assert spec.network.fallback is None
-    assert spec.network.fallback_after_sec == 60.0
+    assert spec.network.fallback_attempts == 2
+    assert spec.live_video is False
 
 
 def test_default_profile_defaults_to_ground(tmp_path):
@@ -187,14 +194,14 @@ def test_external_units_inside_a_profile_is_refused(tmp_path):
 
 FALLBACK = MINIMAL.replace(
     "network: { mode: client }",
-    "network: { mode: client, fallback: cubesat-ap, fallback_after_sec: 45 }",
+    "network: { mode: client, fallback: cubesat-ap, fallback_attempts: 3 }",
 )
 
 
 def test_a_client_may_fall_back_to_an_access_point(tmp_path):
     net = profiles.load(write(tmp_path, FALLBACK)).get(Profile.MAINTENANCE).network
     assert net.fallback == "cubesat-ap"
-    assert net.fallback_after_sec == 45.0
+    assert net.fallback_attempts == 3
 
 
 @pytest.mark.parametrize("mode", ["ap, connection: cubesat-ap", '"off"'])
@@ -211,17 +218,23 @@ def test_a_fallback_must_name_a_connection(tmp_path, value):
         profiles.load(write(tmp_path, body))
 
 
-@pytest.mark.parametrize("value", ["true", "soon", "[1]"])
-def test_fallback_after_sec_must_be_a_number(tmp_path, value):
-    body = FALLBACK.replace("fallback_after_sec: 45", f"fallback_after_sec: {value}")
-    with pytest.raises(profiles.ProfileError, match="fallback_after_sec must be a number"):
+@pytest.mark.parametrize("value", ["true", "soon", "[1]", "1.5"])
+def test_fallback_attempts_must_be_a_whole_number(tmp_path, value):
+    body = FALLBACK.replace("fallback_attempts: 3", f"fallback_attempts: {value}")
+    with pytest.raises(profiles.ProfileError, match="fallback_attempts must be a whole number"):
         profiles.load(write(tmp_path, body))
 
 
 @pytest.mark.parametrize("value", ["0", "-5"])
-def test_fallback_after_sec_must_be_positive(tmp_path, value):
-    body = FALLBACK.replace("fallback_after_sec: 45", f"fallback_after_sec: {value}")
-    with pytest.raises(profiles.ProfileError, match="fallback_after_sec must be positive"):
+def test_fallback_attempts_must_be_at_least_one(tmp_path, value):
+    body = FALLBACK.replace("fallback_attempts: 3", f"fallback_attempts: {value}")
+    with pytest.raises(profiles.ProfileError, match="fallback_attempts must be at least 1"):
+        profiles.load(write(tmp_path, body))
+
+
+def test_the_retired_fallback_wait_is_refused(tmp_path):
+    body = FALLBACK.replace("fallback_attempts: 3", "fallback_after_sec: 60")
+    with pytest.raises(profiles.ProfileError, match="replaced by fallback_attempts"):
         profiles.load(write(tmp_path, body))
 
 
@@ -284,3 +297,22 @@ def test_getting_a_nonsense_profile_is_an_error(tmp_path):
     cfg = profiles.load(write(tmp_path, MINIMAL))
     with pytest.raises(profiles.ProfileError, match="unknown profile"):
         cfg.get("ORBITING")
+
+
+def test_live_video_must_be_a_boolean(tmp_path):
+    body = MINIMAL.replace("persistence: none", "persistence: none\n        live_video: sometimes")
+    with pytest.raises(profiles.ProfileError, match="live_video must be true or false"):
+        profiles.load(write(tmp_path, body))
+
+
+def test_live_video_needs_a_dashboard_to_be_seen_through(tmp_path):
+    body = MINIMAL.replace("persistence: none", "persistence: none\n        live_video: true")
+    with pytest.raises(profiles.ProfileError, match="requires dashboard"):
+        profiles.load(write(tmp_path, body))
+
+
+def test_live_video_with_a_dashboard_loads(tmp_path):
+    body = MINIMAL.replace(
+        "persistence: none", "persistence: none\n        dashboard: true\n        live_video: true"
+    )
+    assert profiles.load(write(tmp_path, body)).get(Profile.MAINTENANCE).live_video is True

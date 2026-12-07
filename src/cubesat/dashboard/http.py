@@ -5,8 +5,14 @@ mosquitto's own WebSocket listener, so this project contains no MQTT-to-
 WebSocket bridge — none to write, none to test, and none to fall out of step
 with ``topics.py``. Subscribing there also replays every retained message, which
 is exactly what a page that has just been opened needs. That decision is what
-lets this file be ``http.server``: four JSON endpoints and a directory of static
+lets this file be ``http.server``: five JSON endpoints and a directory of static
 files do not justify pulling ``aiohttp`` or ``fastapi`` onto a Pi on battery.
+
+**One endpoint is not JSON: ``/api/video``** (2026-12-06), a pass-through to
+PAYLOAD's live video on loopback (``payload/live.py``). PAYLOAD owns the camera
+and decides who may watch; this file only carries the bytes, so the browser
+meets one origin and the camera is reachable only where a profile serves the
+dashboard. A refusal from PAYLOAD is passed on as it came.
 
 **Two sources behind one telemetry endpoint.** ``/api/telemetry`` means "the
 current session", not "the last N rows in the table" — it reads the open
@@ -33,6 +39,7 @@ paths this file builds are allowlists rather than denials:
 
 from __future__ import annotations
 
+import http.client
 import json
 import logging
 import mimetypes
@@ -43,6 +50,8 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
 
+from cubesat.common import config
+from cubesat.contract.build import build as contract_document
 from cubesat.dashboard.archive import DEFAULT_TELEMETRY_LIMIT, Archive
 from cubesat.dashboard.live import LiveHistory
 
@@ -59,6 +68,14 @@ PHOTO_NAME = re.compile(r"^[A-Za-z0-9_.-]+\.(jpg|jpeg|png)$")
 #: rather than into a 404. There is no router today, which is why this is the
 #: whole of the SPA fallback.
 INDEX = "index.html"
+
+#: How long the proxy waits on PAYLOAD for a connection or a chunk. Frames come
+#: many times a second, and PAYLOAD itself ends a stream that goes quiet for
+#: five, so this only bounds a PAYLOAD that has stopped answering at all.
+VIDEO_UPSTREAM_TIMEOUT_SEC = 15.0
+
+#: The proxy's read size: one MJPEG frame at 640 x 480 is ~11 kB.
+VIDEO_CHUNK = 65536
 
 #: Static assets are content-hashed by the bundler, so they can be cached hard.
 #: ``index.html`` is not, and must not be — it is what points at the new hashes.
@@ -85,8 +102,9 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 self._api(path, parse_qs(parsed.query))
                 return
             self._static(path)
-        except (BrokenPipeError, ConnectionResetError):
-            # A browser navigating away mid-response. Not worth a traceback.
+        except (BrokenPipeError, ConnectionResetError, TimeoutError):
+            # A browser navigating away mid-response, or one that stopped
+            # reading a video stream. Not worth a traceback.
             logger.debug("client went away during %s", path)
         except Exception:
             # Nothing a request can do may take the service down: this process
@@ -101,6 +119,19 @@ class DashboardHandler(BaseHTTPRequestHandler):
         if parts == ["api", "telemetry"]:
             limit = _int(query.get("limit", []), DEFAULT_TELEMETRY_LIMIT)
             self._telemetry(archive, limit)
+            return
+
+        if parts == ["api", "video"]:
+            self._video()
+            return
+
+        if parts == ["api", "contract"]:
+            # The wire contract this satellite speaks, so a dashboard can tell
+            # it is talking to one newer than it was built against. Built per
+            # request: it is a few kilobytes of dicts, and a cached copy is one
+            # more thing that could disagree with the code. See
+            # common/contract.py.
+            self._json(contract_document())
             return
 
         if parts == ["api", "missions"]:
@@ -155,6 +186,52 @@ class DashboardHandler(BaseHTTPRequestHandler):
             records = live.records(limit)
             source = "live"
         self._json({"count": len(records), "records": records, "source": source})
+
+    # ── live video ──────────────────────────────────────────────────────────
+
+    def _video(self) -> None:
+        """Carry PAYLOAD's stream, or its refusal, to the browser unchanged."""
+        upstream = http.client.HTTPConnection(
+            "127.0.0.1", config.VIDEO_PORT, timeout=VIDEO_UPSTREAM_TIMEOUT_SEC
+        )
+        try:
+            try:
+                upstream.request("GET", "/stream")
+                response = upstream.getresponse()
+            except OSError:
+                self._error(
+                    HTTPStatus.SERVICE_UNAVAILABLE,
+                    "live video is not available: the payload service is not running",
+                )
+                return
+            self.close_connection = True
+            # A browser that stops reading without closing (a phone asleep with
+            # the tab open) must not hold this thread and the upstream forever:
+            # a write that blocks this long fails, and closing the upstream is
+            # what tells PAYLOAD the viewer is gone.
+            self.connection.settimeout(VIDEO_UPSTREAM_TIMEOUT_SEC)
+            self.send_response(response.status)
+            for name in ("Content-Type", "Content-Length", "Cache-Control"):
+                value = response.getheader(name)
+                if value is not None:
+                    self.send_header(name, value)
+            self.send_header("Connection", "close")
+            self.end_headers()
+            while True:
+                try:
+                    chunk = response.read1(VIDEO_CHUNK)
+                except TimeoutError:
+                    # Headers are already sent, so there is no status left to
+                    # give: ending the body is how the browser learns of it.
+                    logger.warning("live video: payload stopped sending; ending the stream")
+                    break
+                if not chunk:
+                    break
+                self.wfile.write(chunk)
+                self.wfile.flush()
+        finally:
+            # Closing the upstream is what tells PAYLOAD this viewer left.
+            upstream.close()
 
     # ── the archive ─────────────────────────────────────────────────────────
 

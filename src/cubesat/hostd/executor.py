@@ -177,8 +177,8 @@ class RecordingExecutor:
             self.states[command[2]] = ACTIVE if verb == "start" else INACTIVE
         if command[:3] == ("nmcli", "-g", "GENERAL.STATE"):
             # A laptop is "on a network" as far as a client profile can tell.
-            # Answering anything else would make every mock apply of GROUND sit
-            # out the whole fallback wait and then raise a pretend access point.
+            # Answering anything else would make every mock apply of GROUND walk
+            # the saved networks and then raise a pretend access point.
             return Result(command, 0, "100 (connected)\n")
         return Result(command, 0)
 

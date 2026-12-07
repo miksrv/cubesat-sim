@@ -125,6 +125,34 @@ class Service:
         topic = TOPICS[topic_key]
         self.client.publish(topic, envelope(**fields), qos=qos, retain=topic in RETAINED)
 
+    def report(
+        self,
+        command: str,
+        request_id: str | None,
+        status: str,
+        message: str,
+        *,
+        reason_code: str | None = None,
+    ) -> None:
+        """Say what became of a ground command, on ``cubesat/command/result``.
+
+        One sentence for a person, plus the ``request_id`` it answers so a
+        console can print it under the line that asked. ``request_id`` is null
+        when the sender gave none: the answer is still published, because a
+        command from the radio or a bare ``mosquitto_pub`` deserves to be
+        visible too, and a console can still show it by ``command``.
+        """
+        self.publish(
+            "command_result",
+            qos=1,
+            request_id=request_id,
+            command=command,
+            service=self.name,
+            status=status,
+            message=message,
+            reason_code=reason_code,
+        )
+
     def publish_raw(self, topic_key: str, payload: str, *, qos: int = 0) -> None:
         """Publish an already-serialised payload — used when relaying verbatim."""
         topic = TOPICS[topic_key]

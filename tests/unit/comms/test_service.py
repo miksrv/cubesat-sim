@@ -21,6 +21,7 @@ from __future__ import annotations
 import json
 import logging
 import time
+from dataclasses import replace
 
 import pytest
 
@@ -164,6 +165,8 @@ def test_comms_subscribes_to_everything_the_packet_is_assembled_from(comms):
         # whole: it carries the image.
         TOPICS["payload_photo"],
         TOPICS["dhs_status"],
+        # For !sys: where the dashboard is.
+        TOPICS["host_status"],
     }
 
 
@@ -1028,6 +1031,58 @@ def test_sys_answers_immediately_with_the_hosts_own_health(comms):
     assert line.split(" up=")[1].split()[0].endswith("h")
 
 
+def sys_line(service, client, network):
+    obc(client)
+    if network is not None:
+        client.deliver(TOPICS["host_status"], {"network": network})
+    service._mesh._radio.inject("!sys")
+    service.tick()
+    (line,) = sent_replies(service)
+    return line
+
+
+def test_sys_says_where_the_dashboard_is(comms):
+    # The question "the page does not open — where is it?" asked from a phone
+    # on the mesh, which is the one link that works when Wi-Fi is the problem.
+    service, client = comms()
+    network = {"mode": "client", "ssid": "BP_GUEST", "fallback": False, "address": "10.1.2.3"}
+    line = sys_line(service, client, network)
+    assert " wifi=client " in line or line.endswith(" wifi=client")
+    assert " ssid=BP_GUEST" in line
+    assert " ip=10.1.2.3" in line
+
+
+def test_sys_marks_an_access_point_raised_as_a_fallback(comms):
+    service, client = comms()
+    network = {"mode": "ap", "ssid": "CubeSat", "fallback": True, "address": "192.168.66.1"}
+    line = sys_line(service, client, network)
+    assert " wifi=ap-fb" in line
+    assert " ip=192.168.66.1" in line
+
+
+def test_sys_leaves_out_an_ssid_a_beacon_field_cannot_carry(comms):
+    service, client = comms()
+    network = {"mode": "client", "ssid": "Home Wi-Fi", "fallback": False, "address": None}
+    line = sys_line(service, client, network)
+    assert "ssid=" not in line
+    assert "ip=" not in line
+    assert " wifi=client" in line
+
+
+def test_sys_says_nothing_of_a_network_hostd_has_not_described(comms):
+    service, client = comms()
+    line = sys_line(service, client, None)
+    assert "wifi=" not in line
+    client.deliver(TOPICS["host_status"], {"network": "garbled"})
+    service._mesh._radio.inject("!sys")
+    service.tick()
+    assert "wifi=" not in sent_replies(service)[-1]
+    client.deliver(TOPICS["host_status"], {"network": {"mode": 5}})
+    service._mesh._radio.inject("!sys")
+    service.tick()
+    assert "wifi=" not in sent_replies(service)[-1]
+
+
 def test_env_answers_from_the_science_cache_with_its_age(comms):
     service, client = comms()
     obc(client)
@@ -1542,8 +1597,8 @@ def test_the_image_itself_never_settles_in_the_link_service(comms):
 
 
 def test_a_mission_frame_is_not_an_answer_to_anybody(comms):
-    # A mission photographs itself every 300 s and an ack window is ten seconds
-    # wide, so without this roughly one !photo in thirty would be answered with
+    # A mission photographs itself every 30 s and an ack window is ten seconds
+    # wide, so without this roughly one !photo in three would be answered with
     # somebody else's frame — a plausible wrong number rather than an error.
     clock = Clock()
     service, client = comms(clock=clock)
@@ -2013,3 +2068,42 @@ def test_the_status_says_which_channel_commands_are_taken_from(comms):
     service.tick()
 
     assert status(client)["command_channel"] == OUR_CHANNEL
+
+
+# ── command results ─────────────────────────────────────────────────────────
+
+
+def test_the_beacon_command_says_what_the_flag_now_is(comms):
+    service, client = comms()
+    obc(client, profile=Profile.GROUND)
+    command(client, "set_comms_config", request_id="ui-1", params={"beacon_enabled": True})
+    answer = client.last(TOPICS["command_result"])
+    assert (answer["request_id"], answer["service"], answer["status"]) == ("ui-1", "comms", "done")
+    assert answer["message"] == "beacon on"
+    command(client, "set_comms_config", params={"beacon_enabled": False})
+    assert client.last(TOPICS["command_result"])["message"] == "beacon off"
+
+
+def test_beacon_on_in_a_profile_that_does_not_transmit_says_so(comms, monkeypatch):
+    service, client = comms()
+    obc(client, profile=Profile.GROUND)
+    monkeypatch.setattr(service, "_downlink", replace(service._downlink, lora=False))
+    command(client, "set_comms_config", params={"beacon_enabled": True})
+    assert client.last(TOPICS["command_result"])["message"] == (
+        "beacon on, but this profile does not transmit"
+    )
+
+
+def test_a_config_command_with_no_params_is_refused(comms):
+    service, client = comms()
+    obc(client)
+    command(client, "set_comms_config")
+    assert client.last(TOPICS["command_result"])["status"] == "refused"
+
+
+def test_get_telemetry_is_answered_done(comms):
+    service, client = comms()
+    obc(client)
+    command(client, "get_telemetry", request_id="req_8")
+    answer = client.last(TOPICS["command_result"])
+    assert (answer["request_id"], answer["status"]) == ("req_8", "done")

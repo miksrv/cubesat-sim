@@ -20,6 +20,7 @@ from typing import Any
 from cubesat.cli.session import Session
 from cubesat.common.profiles import ProfileConfig
 from cubesat.common.states import Profile
+from cubesat.common.topics import RESULT_REFUSED
 
 #: The topics a plain `cubesat profile` reads. All retained, so subscribing is
 #: the whole query.
@@ -80,7 +81,7 @@ def switch(
     # Subscribed before publishing: HOSTD can finish applying a profile faster
     # than a subscription is set up, and a confirmation that arrives before we
     # are listening is one we would wait out to the timeout.
-    session.subscribe("host_status")
+    session.subscribe("host_status", "command_result")
     params: dict[str, Any] = {"profile": wanted.value}
     if ttl_minutes is not None:
         params["ttl_minutes"] = ttl_minutes
@@ -88,8 +89,17 @@ def switch(
         params["mission_label"] = mission_label
     request_id = session.send("set_profile", **params)
 
-    answer = session.await_message(
-        "host_status", lambda payload: payload.get("profile_requested") == wanted.value
+    outcome = session.await_outcome(request_id)
+    if outcome is not None and outcome.get("status") == RESULT_REFUSED:
+        return 1, [f"Refused: {outcome.get('message')}."]
+    # HOSTD publishes its status before it answers, so by now this is the status
+    # after the switch and not the retained one from before it.
+    answer = (
+        session.await_message(
+            "host_status", lambda payload: payload.get("profile_requested") == wanted.value
+        )
+        if outcome is not None
+        else None
     )
     if answer is None:
         return 1, [

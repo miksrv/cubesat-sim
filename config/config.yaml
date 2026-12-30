@@ -94,7 +94,7 @@ beacon:
   LOW_POWER: 300
   SAFE: 600
 
-# The flight recorder's own settings.
+# Battery telemetry.
 eps:
   # Rates are computed by EPS from the terminal voltage: the X728's gauge is a
   # MAX17040/41 and has no rate register (verified 2026-09-01,

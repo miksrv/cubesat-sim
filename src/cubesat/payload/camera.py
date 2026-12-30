@@ -21,8 +21,8 @@ somebody had to choose, whose only real use was the one now automatic.
 **Photos are filed per mission**, under ``<data>/photos/<mission_id>/``, so a
 gallery groups the way the charts do. PAYLOAD does not own missions — DHS does —
 so the id arrives on ``dhs_status`` and is passed in here. The *root* arrives
-with it, from the same message: the two databases number their missions
-independently, so an id alone does not name a directory (see
+with it, from the same message: a database numbers its missions
+from 1, so an id alone does not name a directory (see
 ``config.photos_root_for``). Id and root travel together as one pair through
 ``CaptureContext`` for the same reason every other field there does — a series
 spans minutes, and a frame filed under this mission's id in the previous
@@ -354,10 +354,9 @@ class CameraController:
         selects a *sibling* root rather than adding a level above the id.
 
         ``photos_root`` is which database's root — a mission id alone does not
-        name a directory, because both databases issue ids from 1. It is
+        name a directory, because every database issues ids from 1. It is
         ``config.photos_root_for`` applied to what DHS reported, and a caller
-        that names none gets the mission database's root, which is where every
-        photograph filed before there was a second database already is.
+        that names none gets the mission database's root.
 
         With no mission, it is the scratch directory on the tmpfs, and the
         photograph is never written to the card at all. See the module docstring:

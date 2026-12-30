@@ -159,3 +159,12 @@ def _fast_clock():
             return 99.0
 
     return clock
+
+
+def test_an_outcome_is_kept_when_another_answer_follows_it_at_once(session, fake_client):
+    topic = TOPICS["command_result"]
+    fake_client.deliver(topic, {"request_id": "mine", "status": "accepted"})
+    assert session.await_outcome("mine", timeout=0.01) is None
+    fake_client.deliver(topic, {"request_id": "mine", "status": "done"})
+    fake_client.deliver(topic, {"request_id": "other", "status": "done"})
+    assert session.await_outcome("mine", timeout=0.01)["request_id"] == "mine"

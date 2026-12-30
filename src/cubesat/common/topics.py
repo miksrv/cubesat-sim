@@ -8,7 +8,9 @@ kind of bug this architecture can have.
 from __future__ import annotations
 
 import json
+import re
 import time
+from collections.abc import Collection
 from typing import Any
 
 TOPICS: dict[str, str] = {
@@ -51,7 +53,7 @@ TOPICS: dict[str, str] = {
     # Two consequences worth holding on to. The message is large for a retained
     # topic (a 1920x1080 JPEG, base64: half a megabyte or so), which is fine in
     # RAM and would not be on a card. And a retained frame outlives the session
-    # it was taken in, so PAYLOAD clears it when the mission changes rather than
+    # it was taken in, so PAYLOAD clears it when it starts rather than
     # letting a visitor meet the last demo's photograph as if it were current.
     "payload_photo": "cubesat/payload/photo",
     "comms_status": "cubesat/comms/status",
@@ -158,6 +160,37 @@ RESULT_REFUSED = "refused"
 RESULT_FAILED = "failed"
 
 RESULT_STATUSES = (RESULT_ACCEPTED, RESULT_DONE, RESULT_REFUSED, RESULT_FAILED)
+
+
+#: What a ``request_id`` may look like. It comes from a ground client and is
+#: logged and echoed — by root's HOSTD among others — so one with a newline in it
+#: would forge lines in the log an operator reads first.
+REQUEST_ID = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
+
+
+def request_id_of(payload: dict[str, Any]) -> str | None:
+    """The sender's correlation token, or None if it gave none worth keeping.
+
+    Dropped rather than escaped: an id that is not a token correlates nothing.
+    """
+    value = payload.get("request_id")
+    return value if isinstance(value, str) and REQUEST_ID.fullmatch(value) else None
+
+
+def command_of(
+    payload: dict[str, Any], handled: Collection[str]
+) -> tuple[str, str | None, dict[str, Any]] | None:
+    """``(name, request_id, params)`` of a ground command, or None if not ours.
+
+    ``cubesat/command`` is shared, so a command another service handles is
+    dropped without a word: a warning per foreign command would make every
+    profile change look like a fault in the recorder.
+    """
+    name = payload.get("command")
+    if not isinstance(name, str) or name not in handled:
+        return None
+    params = payload.get("params")
+    return name, request_id_of(payload), params if isinstance(params, dict) else {}
 
 
 def envelope(**fields: Any) -> str:

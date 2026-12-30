@@ -88,7 +88,7 @@ profile — with exactly one exception, spelled out in [Safety and recovery](#sa
 
 | Profile | Use case | Wi-Fi | Mission services | Dashboard | Persistence | Downlink |
 |---|---|---|---|---|---|---|
-| `GROUND` | Default; every boot lands here. Somebody is looking: the desk, a school, a fair, the office | saved network, else **own AP** after 60 s | all | ✅ | — (RAM only) | LoRa, **beacon off** |
+| `GROUND` | Default; every boot lands here. Somebody is looking: the desk, a school, a fair, the office | saved network, else **own AP** once every saved network has been tried twice | all | ✅ | — (RAM only) | LoRa, **beacon off** |
 | `FLIGHT` | Nobody is looking: a trip, the walk to work | **off** | all | — | ✅ + GNSS track + photos | LoRa, beacon on |
 | `MAINTENANCE` | `apt upgrade`, `git pull`, reflashing the Heltec | as `GROUND` | **none** | — | — | none |
 
@@ -187,15 +187,15 @@ something to do:
   arrive, so failing on it would send every indoor demonstration to `SAFE`. Log it and move on
 - publish the result; on a real failure go to `SAFE` rather than pretending `NOMINAL`
 
-`LOW_POWER` currently only changes a label. It should mean, concretely:
+`LOW_POWER` means, concretely:
 
 | Knob | `NOMINAL` | `LOW_POWER` |
 |---|---|---|
 | ADCS poll | 2 Hz | 0.2 Hz |
 | Payload science poll | 60 s | 300 s |
-| COMMS loop | 30 s | 300 s |
+| COMMS loop | 30 s | 60 s |
 | Camera | permitted | refused |
-| LoRa TX | every loop | every Nth loop |
+| LoRa beacon | every 60 s | every 300 s |
 | CPU governor | `ondemand` | `powersave` |
 
 **`SCIENCE` was removed on 2026-09-02, and the reasoning is worth keeping.** It came through the
@@ -265,7 +265,7 @@ it outright, no matter what the state wants.
 | | `STANDBY` | `NOMINAL` | `LOW_POWER` | `SAFE` | `CRITICAL` |
 |---|---|---|---|---|---|
 | `GROUND` | — | poll + stream + camera | throttled, network (AP included) + dashboard kept | sensors only, network kept, still listening | poweroff |
-| `FLIGHT` | — | poll + log + track, a frame every 5 min | throttled, radio duty-cycled | log only, still listening, beacon every 10 min | poweroff |
+| `FLIGHT` | — | poll + log + track, a frame every 30 s | throttled, radio duty-cycled | log only, still listening, beacon every 10 min | poweroff |
 | `MAINTENANCE` | services down | — | — | — | poweroff |
 
 The important reading: `LOW_POWER` and `SAFE` do **not** tear down the network or the dashboard in
@@ -345,7 +345,9 @@ OBC → hostd:
 {"action": "set_governor", "params": {"governor": "powersave"}}
 {"action": "poweroff", "params": {"reason": "battery_critical"}}
 {"action": "reboot", "params": {"reason": "ground command"}, "request_id": "req_011"}
+{"action": "restart_service", "params": {"service": "adcs"}, "request_id": "req_012"}
 {"action": "boot_settled"}
+{"action": "clear_resume"}
 ```
 
 hostd → everyone, retained, so a late subscriber knows the truth immediately:
@@ -355,10 +357,13 @@ hostd → everyone, retained, so a late subscriber knows the truth immediately:
   "timestamp": 1741863600.0,
   "profile": "GROUND",
   "profile_requested": "GROUND",
-  "network": {"mode": "ap", "ssid": "cubesat", "clients": 2, "fallback": true},
+  "network": {"mode": "ap", "ssid": "cubesat", "clients": 2, "fallback": true, "address": "192.168.66.1"},
   "units": {"cubesat@adcs.service": "active", "cubesat-dashboard.service": "active"},
   "governor": "ondemand",
-  "errors": []
+  "errors": [],
+  "ttl_expires_at": null,
+  "previous": null,
+  "boot": true
 }
 ```
 
@@ -486,15 +491,15 @@ but compact lines there is no second case left to reconcile. Second, the general
 reply is that it reads the **handler's own** message where there is one to read — `take_photo` →
 `payload_photo`, `set_profile` → the `st=`/`pr=` it already carries, `safe`/`recover` → `st=`. Where
 a handler says nothing an ack can read, the honest answer stays the state line and nothing is
-invented; `restart_service` is that case today, because HOSTD reports on `host_status` and COMMS
-does not subscribe to it.
+invented; `restart_service` is that case today: its outcome is on `command_result`,
+which COMMS does not read.
 
 Queries are the same mechanism with more fields and no ten-second wait. `!ping` answers with an
 ordinary beacon immediately — proof of life on demand. `!pos` adds `age=<seconds>` and may
 therefore report a **stale** fix honestly; the scheduled beacon never does, because it has no
 room for an age and a coordinate without one is indistinguishable from a current one. That is
-the lost-satellite query. `!mission` answers `re=mission m= rows= dist=` from the DHS cache,
-and `!photo`'s ack carries the frame number and the free megabytes.
+the lost-satellite query. `!mission` answers `re=mission m= rows=` from the DHS cache,
+and `!photo`'s ack was to carry the frame number and the free megabytes.
 
 *Amended 2026-09-03:* `!photo` now answers about the photograph, and the fields are not quite the
 ones promised above. It carries `ok=1 kb=<size> seq=<frame>` read from PAYLOAD's own `payload_photo`
@@ -503,7 +508,7 @@ that is the frame number, and the mission id not at all because every beacon alr
 The **free megabytes are not there**: they live on `payload_status`, which COMMS does not subscribe
 to, and the case they were wanted for arrives instead as `err=nospace` from the refusal itself. A
 refusal is the other half of the answer and is named: `err=state` (the mission state forbids the
-camera), `err=nospace`, `err=camera`, one word each from `payload/camera.py`, because a beacon field
+camera), `err=nospace`, `err=camera`, one word each from `common/topics.py`, because a beacon field
 may not contain a space and PAYLOAD's sentence cannot travel. Nothing published in the ten seconds
 is `err=noreply` with **no `ok=`** — silence is COMMS' own observation and worth reporting, while
 `ok=0` would be a verdict on a capture it never saw. A mission's own frames are excluded by `kind`:
@@ -690,9 +695,10 @@ source of the battery telemetry that drives `CRITICAL`, and a satellite that can
 battery cannot protect its filesystem.
 
 **Persistence moves out of COMMS into its own service, `DHS`** — the Data Handling Subsystem, the
-OBDH / mass-memory role on a real spacecraft. The reason is a use case, not taste: in `FLIGHT` and
-in `SAFE` the radio goes off, but the GNSS track has to keep recording. With the database owned by
-the link service that is impossible — turning off the link turns off the recorder. It also keeps
+OBDH / mass-memory role on a real spacecraft. The reason is a use case, not taste: the GNSS
+track has to keep recording whatever happens to the radio — a flat node, a restarted link, a profile
+that transmits nothing. With the database owned by the link service, losing the link loses the
+recorder. It also keeps
 chart history out of a process busy doing radio I/O with timeouts. After the split, `COMMS` is
 purely the link: the LoRa beacon and re-publishing uplinked commands.
 
@@ -723,7 +729,7 @@ Database files live in `/var/lib/cubesat/` (`CUBESAT_DATA_DIR`), not in the chec
 | Profile | SQLite | GNSS track | Remote API | LoRa | Photos |
 |---|---|---|---|---|---|
 | `GROUND` | **no** (a RAM ring for the charts) | no | no | listens and answers, beacon off | on demand, never stored |
-| `FLIGHT` | `comms.db` | **yes, the point of the profile** | no | duty-cycled | a frame every 5 min |
+| `FLIGHT` | `comms.db` | **yes, the point of the profile** | no | duty-cycled | a frame every 30 s |
 | `MAINTENANCE` | no | no | no | no | no |
 
 There is one database. `DIAG` wrote a second, `diag.db`, until it was retired on 2026-12-04; a
@@ -749,10 +755,10 @@ the `SCIENCE` gate would mean `FLIGHT` records nothing unless someone remembers 
 before leaving the house. Removing the gate is also what left the state itself with nothing to do,
 which is why it is gone as well — see [Mission states](#mission-states).
 
-**The telemetry table needs position columns.** The current schema keeps GNSS data only inside
-`raw_json` — there are no `lat`/`lon` columns (see the [SQLite schema](../README.md#dhs) in
-the README). `FLIGHT` exists to record a track, so `lat`, `lon`, `alt`, `speed`, `fix` and
-`satellites` have to become real columns, or every chart and export has to parse JSON per row.
+**The telemetry table has position columns** (see the [SQLite schema](../README.md#dhs) in the
+README). `FLIGHT` exists to record a track, so `lat`, `lon`, `alt`, `speed`, `fix` and `satellites`
+are real columns; before the rewrite they were only inside `raw_json`, and every chart and export
+would have had to parse JSON per row.
 
 ---
 
@@ -836,6 +842,7 @@ owns it — and gains `mission_id`. Alongside it:
 | `rows` | Telemetry row count, filled in on close |
 | `first_fix_at` | When GNSS first had a fix — null for an indoor session |
 | `distance_m` | Track length, computed on close |
+| `purged_at` | When retention removed its rows and photographs |
 | `notes` | Free text, for anything the operator wants to add afterwards |
 
 `rows` and `distance_m` are derived values kept on the mission row on purpose: a listing of forty

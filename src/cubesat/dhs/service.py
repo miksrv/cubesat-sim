@@ -7,10 +7,9 @@ the mission; it records what the others say, which is a small job that has to
 work every single time.
 
 **Persistence lives here rather than in COMMS, and the use case is the reason.**
-In ``FLIGHT`` and in ``SAFE`` the radio goes off while the GNSS track must keep
-recording. With the database owned by the link service, turning the link off
-meant losing the recorder — so the two are separate processes, and COMMS
-persists nothing.
+The GNSS track must keep recording whatever happens to the radio. With the
+database owned by the link service, losing the link meant losing the recorder —
+so the two are separate processes, and COMMS persists nothing.
 
 **Whether a row may be written is the profile's decision; how often is the
 state's.** ``Persistence.MISSION_DB`` writes to ``comms.db``; the cadence table
@@ -79,7 +78,7 @@ from cubesat.common.states import (
     Persistence,
     Profile,
 )
-from cubesat.common.topics import RESULT_DONE, RESULT_FAILED, RESULT_REFUSED, TOPICS
+from cubesat.common.topics import RESULT_DONE, RESULT_FAILED, RESULT_REFUSED, TOPICS, command_of
 from cubesat.dhs import recorder as recorder_module
 from cubesat.dhs import retention, schema
 from cubesat.dhs.missions import Deletion, Mission, MissionStore
@@ -309,20 +308,11 @@ class DhsService(Service):
     # ── deleting a mission ──────────────────────────────────────────────────
 
     def _on_command(self, data: dict[str, Any]) -> None:
-        """Pick DHS' one verb off the shared command topic.
-
-        Anything else on ``cubesat/command`` belongs to OBC, PAYLOAD or COMMS
-        and is dropped without a word — the same silence PAYLOAD keeps about
-        ``set_profile``. A warning per foreign command would make every profile
-        change look like a fault in the recorder.
-        """
-        name = data.get("command")
-        if not isinstance(name, str) or name not in HANDLED:
+        """Pick DHS' one verb off the shared command topic."""
+        command = command_of(data, HANDLED)
+        if command is None:
             return
-        request_id = data.get("request_id")
-        request_id = request_id if isinstance(request_id, str) else None
-        params = data.get("params")
-        params = params if isinstance(params, dict) else {}
+        name, request_id, params = command
         self.log.info("command %s (request_id=%s)", name, request_id)
         self._delete_mission(request_id, params)
 

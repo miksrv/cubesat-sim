@@ -35,8 +35,8 @@ The query verbs — ``ping``, ``pos``, ``sys``, ``env``, ``mission`` — are
 answered by COMMS itself from its caches, immediately and without a relay:
 the radio is the thing being asked.
 
-Ordinary mesh chat does not start with ``!``, so a message this table does not
-know is still just chat and is never answered.
+The ``!`` is optional. A bare line this table does not know is ordinary chat and
+is never answered; with a ``!`` it is answered ``err=unknown``.
 """
 
 from __future__ import annotations

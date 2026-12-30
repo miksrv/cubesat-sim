@@ -186,9 +186,10 @@ def test_a_beacon_carries_no_position_until_there_is_a_fix(service_factory, monk
     radio = MockRadio()
     service, client = build(service_factory, monkeypatch, radio=radio)
     thread = start(service)
-    announce(client)
+    # Before the profile that starts the beacon, or the first one has no battery.
     client.deliver(TOPICS["eps_status"], EPS)
     client.deliver(TOPICS["adcs_status"], adcs({**TRACK[0], "fix": False}))
+    announce(client)
     assert wait_until(lambda: len(radio.sent) >= 2)
     stop(service, thread)
 

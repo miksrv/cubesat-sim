@@ -67,12 +67,7 @@ to lean on, and that ``pub.subscribe(..., "meshtastic.receive")`` delivers.
   node in range rather than lost, which is why it is worth naming here.
 * **``hopStart``/``hopLimit``.** The hop count in ``RadioMessage`` is their
   difference — **measured 2026-09-02**, see ``_hops``.
-* **The received channel index, and what its absence means.** Read from the
-  packet's ``channel`` key, taken to be *absent* rather than zero on the primary
-  channel because protobuf omits a zero field. That is read from the library,
-  not from a packet anybody has looked at — see ``CHANNEL_KEY`` and bench check
-  V15. It is the constant the uplink filter rests on, so it is the one worth
-  being loudest about.
+* **The received channel index** — **measured 2026-09-03**, see ``CHANNEL_KEY``.
 * **Reading the node id and the region back.** Both are cosmetic: they populate
   ``comms_status`` so an operator can see which node answered. Every accessor is
   best-effort and yields None rather than raising, because a status field is not
@@ -392,7 +387,10 @@ def _channel(packet: Any) -> int:
 
 
 def _hops(packet: Any) -> int | None:
-    """Mesh hops this packet took, or None when the fields are not both there.
+    """Mesh hops this packet took, or None when the sender did not say.
+
+    An absent ``hopLimit`` is a zero, which protobuf omits: the packet arrived on
+    its last relay.
 
     ``hopStart`` is the hop limit the sender transmitted with and ``hopLimit``
     is what remains on arrival, so their difference is the hops taken — 0 means
@@ -411,11 +409,11 @@ def _hops(packet: Any) -> int | None:
     commands sent on channel 1 from beyond direct range were all accepted, with
     a bayme.sh ``ROUTER`` that is not the operator's between the two nodes. Both
     halves are therefore measured, and the value stays best-effort all the same
-    — None whenever either field is missing or the difference is not a sane hop
+    — None when ``hopStart`` is missing or the difference is not a sane hop
     count.
     """
     start = packet.get("hopStart")
-    limit = packet.get("hopLimit")
+    limit = packet.get("hopLimit", 0)
     if not isinstance(start, int) or not isinstance(limit, int):
         return None
     hops = start - limit

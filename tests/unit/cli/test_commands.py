@@ -31,6 +31,20 @@ def session(fake_client):
         yield live
 
 
+@pytest.fixture
+def answered(monkeypatch, fake_client):
+    """HOSTD answering the next command, whose request id is fixed here."""
+    monkeypatch.setattr("cubesat.cli.session.uuid.uuid4", lambda: SimpleNamespace(hex="0" * 32))
+
+    def deliver(status, message="said"):
+        fake_client.deliver(
+            TOPICS["command_result"],
+            {"request_id": "cli-00000000", "status": status, "message": message},
+        )
+
+    return deliver
+
+
 def text(lines: list[str]) -> str:
     return "\n".join(lines)
 
@@ -91,7 +105,10 @@ def test_a_profile_this_deployment_does_not_define_is_refused_too():
     assert "not defined in this deployment" in text(complaints)
 
 
-def test_switching_publishes_the_command_and_confirms_from_host_status(session, fake_client):
+def test_switching_publishes_the_command_and_confirms_from_host_status(
+    session, fake_client, answered
+):
+    answered("done")
     fake_client.deliver(
         TOPICS["host_status"], {"profile": "FLIGHT", "profile_requested": "FLIGHT", "errors": []}
     )
@@ -119,7 +136,10 @@ def test_switching_without_a_ttl_sends_none_so_the_profile_s_own_applies(session
     assert fake_client.payloads(TOPICS["command"])[-1]["params"] == {"profile": "GROUND"}
 
 
-def test_a_switch_that_only_half_applied_is_not_a_success(session, fake_client):
+def test_a_switch_that_only_half_applied_is_not_a_success(
+    session, fake_client, answered
+):
+    answered("failed")
     fake_client.deliver(
         TOPICS["host_status"],
         {"profile": "MAINTENANCE", "profile_requested": "GROUND", "errors": ["hostapd failed"]},
@@ -132,6 +152,21 @@ def test_a_switch_that_only_half_applied_is_not_a_success(session, fake_client):
     assert "hostapd failed" in text(lines)
 
 
+def test_a_status_from_before_the_switch_is_not_its_answer(session, fake_client):
+    # Re-applying the active profile: the retained status already names it.
+    fake_client.deliver(
+        TOPICS["host_status"], {"profile": "GROUND", "profile_requested": "GROUND", "errors": []}
+    )
+    code, lines = profile_cmd.switch(session, Profile.GROUND)
+    assert code == 1
+    assert "No answer from the satellite" in text(lines)
+
+
+def test_a_switch_obc_refused_says_why(session, answered):
+    answered("refused", "unknown profile")
+    assert profile_cmd.switch(session, Profile.GROUND) == (1, ["Refused: unknown profile."])
+
+
 def test_a_switch_nobody_answered_names_the_logs_to_read(session, fake_client):
     code, lines = profile_cmd.switch(session, Profile.GROUND)
     assert code == 1
@@ -141,7 +176,10 @@ def test_a_switch_nobody_answered_names_the_logs_to_read(session, fake_client):
     assert fake_client.payloads(TOPICS["command"])[-1]["command"] == "set_profile"
 
 
-def test_a_ttl_that_was_armed_is_reported_back(session, fake_client):
+def test_a_ttl_that_was_armed_is_reported_back(
+    session, fake_client, answered
+):
+    answered("done")
     fake_client.deliver(
         TOPICS["host_status"],
         {

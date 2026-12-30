@@ -210,3 +210,28 @@ def test_temperature_ignores_unparseable_sysfs(monkeypatch, tmp_path):
     sysfs.write_text("warm-ish")
     monkeypatch.setattr(metrics, "Path", lambda _p: sysfs)
     assert metrics._cpu_temperature() is None
+
+
+def test_cpu_load_is_measured_across_threads(monkeypatch):
+    # psutil's own previous reading is per thread, so the first question asked
+    # over MQTT used to be answered with an idle CPU.
+    import threading
+    from collections import namedtuple
+
+    times = namedtuple("times", "user idle iowait guest")
+    clock, now = [0.0], [times(10, 90, 0, 5)]
+    monkeypatch.setattr(metrics.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(metrics.psutil, "cpu_times", lambda: now[0])
+    monkeypatch.setattr(metrics.psutil, "cpu_percent", lambda interval: 7.0)
+    load = metrics._CpuLoad()
+    # Nothing to compare with yet: a short sample, not a zero.
+    assert load.percent() == 7.0
+
+    clock[0], now[0] = 30.0, times(40, 150, 10, 35)
+    answers = []
+    thread = threading.Thread(target=lambda: answers.append(load.percent()))
+    thread.start()
+    thread.join()
+    assert answers == [30.0]
+    # Asked again at once, it is the same measurement.
+    assert load.percent() == 30.0

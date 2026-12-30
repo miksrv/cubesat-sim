@@ -29,6 +29,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+#: ``ended_by`` for a run a ground ``reboot`` ended.
+ENDED_BY_REBOOT = "reboot"
+
 
 @dataclass(frozen=True)
 class PreviousRun:
@@ -50,7 +53,7 @@ class PreviousRun:
     #: How many resumes have been taken in a row without a session living long
     #: enough to count as a flight. The boot-loop fence.
     resume_count: int = 0
-    #: How the run ended, when it ended on purpose. ``"reboot"`` is the only
+    #: How the run ended, when it ended on purpose. ``ENDED_BY_REBOOT`` is the only
     #: value written today (2026-12-04): a ``reboot`` from the ground is a
     #: decision, not an interruption, and a ``FLIGHT`` that resumed itself after
     #: one would be the satellite overruling the person who just asked for

@@ -84,9 +84,8 @@ and the field has not seen**: `FLIGHT` in the field (a moving GNSS fix, V2 and V
 after a real reset), `GROUND`'s fallback to its own access point (V6, V17), and `reboot` over the
 radio (V17). `GROUND` itself is mostly the old `DEMO` on a home network, which has run; what is new
 in it is the decision to fall back. **Almost everything left is a bench check or a decision.** What can still be written without the satellite: the
-photographs missing from a mission export (which blocks the public demo), the export and import
-verbs the archive dialog still lacks, the `photo` ack's frame fields — the last line of the radio
-contract still unwritten — the chart line that should break on a gap, an end-to-end test against
+photographs missing from a mission export, the export and import
+verbs the archive dialog still lacks, the chart line that should break on a gap, an end-to-end test against
 the replay build. The one defect the hardware found in the logic, `restart_service` latching `SAFE`,
 is fixed: `health.expect_restart` waives the departure OBC itself asked for, for one loss grace.
 
@@ -227,7 +226,7 @@ morning.
    same place). DHS closes the mission (`profile_change`, or `shutdown` after a reboot); the
    beacon goes quiet, because
    `GROUND` starts transmission off; the dashboard comes up. At work there is no network the
-   satellite knows, so after 60 s it raises its own access point — join it from the phone, open
+   satellite knows, so once every saved one has been tried twice it raises its own access point — join it from the phone, open
    `http://192.168.66.1/`, and SSH is reachable on the same network. `cubesat status` is the one command that answers
    without a browser.
 5. **Look at it at home** in `GROUND`: the mission in the archive, its track on the map, its charts,
@@ -388,9 +387,8 @@ fell at 8–10 %/h; unplugged, the voltage dropped 50 mV at once and then fell a
 has no current sense, so its state of charge is a reconstruction, and a rate fitted to it describes
 the model settling. That closed the 2026-08-31 "SOC down while voltage rose" mystery, and it found a
 defect on the way: `on_mains` rested on that rate alone, so a plugged-in satellite read as being on
-battery and was hours from a `CRITICAL` poweroff on a desk. The fix — `voltage_rate` beside
-`charge_rate`, the measured slope deciding and the modelled one confirming — is in
-`obc/power_policy.py`, with the full series in `docs/hardware-x728-ups-hat.md`.
+battery and was hours from a `CRITICAL` poweroff on a desk. The fix — `on_mains` asks
+the measured `voltage_rate` and nothing else — is in `obc/power_policy.py`, with the full series in `docs/hardware-x728-ups-hat.md`.
 
 **What is left is the original question: the pack charges slowly, and nobody knows why.** Measured
 2026-09-01: CanaKit 5.1 V / 3.5 A on the X728's USB-C input, LEDs one steady one blinking, SOC

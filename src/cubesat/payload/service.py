@@ -27,7 +27,7 @@ says which:
     kind="mission_frame"  one frame of an open mission: path, size, sequence
 
 A refusal is the third shape and carries no ``kind`` at all: ``status="ERROR"``,
-the sentence a person reads in ``reason``, and one word from ``camera.py`` in
+the sentence a person reads in ``reason``, and one word from ``common/topics.py`` in
 ``reason_code``. The code is not decoration — since 2026-09-03 COMMS reads this
 topic to answer ``!photo`` over the radio, where a field may not contain a space
 and the sentence therefore cannot travel. It also has to tell a ``take_photo``
@@ -95,6 +95,7 @@ from cubesat.common.topics import (
     STATUS_ERROR,
     STATUS_SUCCESS,
     TOPICS,
+    command_of,
 )
 from cubesat.hal import registry
 from cubesat.hal.interfaces import Camera, EnvironmentSensor
@@ -159,8 +160,8 @@ class PayloadService(Service):
         #: From dhs_status. None until DHS opens a mission.
         self._mission_id: int | None = None
         #: The photo root the open mission files under, from the same message as
-        #: the id and only ever set with it. Two databases issue mission ids from
-        #: 1 apiece, so the id on its own does not name a directory.
+        #: the id and only ever set with it. A database issues mission ids from
+        #: 1, so the id on its own does not name a directory.
         self._photos_root: Path | None = None
         #: The last GNSS sub-object that carried a fix, with its own timestamp.
         self._position: dict[str, Any] | None = None
@@ -374,13 +375,10 @@ class PayloadService(Service):
         self._position = {**gnss, "at": data.get("timestamp")}
 
     def _on_command(self, data: dict[str, Any]) -> None:
-        name = data.get("command")
-        if not isinstance(name, str) or name not in HANDLED:
+        command = command_of(data, HANDLED)
+        if command is None:
             return
-        request_id = data.get("request_id")
-        request_id = request_id if isinstance(request_id, str) else None
-        params = data.get("params")
-        params = params if isinstance(params, dict) else {}
+        name, request_id, params = command
         self.log.info("command %s (request_id=%s)", name, request_id)
         self._take_photo(request_id, params)
 
@@ -516,7 +514,7 @@ class PayloadService(Service):
         Two spellings of the same no, and both are needed. ``reason`` is the
         sentence a person reads, with the numbers in it — how many megabytes are
         left, which state refused. ``reason_code`` is one word from
-        ``camera.py``, and it exists because the sentence cannot cross the radio:
+        ``common/topics.py``, and it exists because the sentence cannot cross the radio:
         a beacon field may not contain a space, so ``!photo``'s ack carries the
         code (``err=nospace``) and the dashboard carries the sentence.
         """

@@ -5,7 +5,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ## Read This First
 
 **The hardware is finished and validated. All of the software has now run on it, in two of the six
-profiles, for minutes.** Those are different kinds of confidence, and conflating them is the main
+profiles there were then, for minutes.** Those are different kinds of confidence, and conflating them is the main
 way to go wrong here:
 
 - Every component in the README's Hardware table is on the assembled satellite, bench-tested, and
@@ -36,7 +36,7 @@ MAX17048 would have, which had made `charge_rate` a decoded constant for weeks),
 class of BNO055 bit error that reaches the recorder (V14), and one real defect in the logic —
 **`restart_service` latched `SAFE`**, because the restarted service's goodbye read to OBC as a lost
 subsystem; fixed with `health.expect_restart`, which waives the one departure OBC itself asked for.
-Expect more of that shape from the four profiles still waiting: the mock HAL cannot fail the way a
+Expect more of that shape from the behaviours still waiting: the mock HAL cannot fail the way a
 shared directory, a file lock, a gauge or an access point does.
 
 The practical consequence: a passing test proves the logic, never the register map. Where a driver
@@ -103,8 +103,8 @@ Three structural decisions that are easy to accidentally undo:
    give flight software root, and never move profile logic into `HOSTD`.
 2. **`HOSTD` may never stop `cubesat@obc` or `mosquitto`; `OBC` may never stop `cubesat-hostd`.**
    Enforce in code, not by convention — each would be sawing off the branch it sits on.
-3. **`DHS` owns persistence, not `COMMS`.** In `FLIGHT` and `SAFE` the radio goes off while the
-   GNSS track must keep recording, so the recorder cannot live inside the link service. `COMMS`
+3. **`DHS` owns persistence, not `COMMS`.** The GNSS track must keep recording whatever happens to
+   the radio, so the recorder cannot live inside the link service. `COMMS`
    persists nothing.
 
 Whether a telemetry row may be written is decided by the **profile**; how often, by the **state**.
@@ -412,7 +412,8 @@ Ground commands share the one `cubesat/command` topic; the `command` field selec
 **Every handler answers on `cubesat/command/result`** (2026-12-06): `accepted`, `done`, `refused`
 or `failed`, one sentence, the command's `request_id`. What goes through HOSTD answers twice (OBC
 `accepted`, HOSTD the outcome), and OBC mints a `request_id` for a command that came without one so
-the pair stays matched. A new command handler that does not answer is a console left waiting.
+the pair stays matched. The five questions (`ping`, `get_position`, `get_system`, `get_environment`,
+`get_mission`) are answered there by COMMS with the radio reply's fields. A new command handler that does not answer is a console left waiting.
 **The vocabulary lives in `README.md` → The command vocabulary, and only there** — one table, every
 command in all three spellings (radio, shell, JSON). Do not restate it elsewhere: a second copy is
 a copy that disagrees after the first edit.
@@ -423,6 +424,10 @@ downstream knows or cares which *link* a command arrived on — but a command wi
 now has no radio path at all. Hand-composed JSON over the air used to be relayed verbatim and is
 not any more: one parser for the air instead of two, and nothing left that can disagree with
 `compact.py` about what a command is.
+
+**The ground station's field dashboard does not offer `reboot`** (2026-12-28): the owner does not want
+the satellite restarted remotely from there, so neither the page nor its receiver will send it. The
+satellite still accepts it, from a phone on the channel included. There is no ground `poweroff`.
 
 **The `FLIGHT` recovery path is intact, and it is why this is written down.** `profile ground`,
 `reboot`, `safe`, `recover` and `restart <svc>` are all compact verbs, so a satellite with Wi-Fi
@@ -456,7 +461,7 @@ See `README.md` for full payload schemas and the SQLite table layout.
 | Where | What | Committed |
 |---|---|---|
 | `config/config.yaml` | Runtime defaults: broker, intervals, per-state cadence, camera resolution | ✅ |
-| `config/profiles.yaml` | Profile definitions and the external-unit registry | ✅ |
+| `config/profiles.yaml` | Profile definitions | ✅ |
 | `config/mosquitto/` | The broker's two listeners and the browser ACL, installed by `scripts/install.sh` | ✅ |
 | `.env` / environment | Per-deployment values and **all secrets** | ❌ never |
 
@@ -550,8 +555,8 @@ python -m cubesat.obc            # each service's __main__.py is its entry point
 
 Structural rules that are easy to erode, all with a reason:
 
-- **`__init__.py` files stay empty.** No re-exports. `hostd` runs as root and must not pull `paho`,
-  `yaml`, `smbus2` and the HAL into that process through a chain of package initialisers.
+- **`__init__.py` files stay empty.** No re-exports. `hostd` runs as root and must not pull `smbus2`
+  and the HAL into that process through a chain of package initialisers.
 - **`__main__.py` is thin** — argument parsing, logging setup, construct, run, handle SIGTERM. The
   logic lives in `service.py` so it is testable without spawning a process.
 - **Every service inherits `common.service.Service`** for broker connect, retained subscriptions,
@@ -609,7 +614,7 @@ having different privileges and dependencies.
 
 Individual units are not started by hand — **a profile is the unit of operation**, applied via the
 `cubesat` CLI: `cubesat profile flight --ttl 8h --mission "walk to work"`, plus `cubesat status`,
-`cubesat mission list` and `cubesat beacon on|off`. It is a thin MQTT client publishing the same ground
+`cubesat mission list`, `cubesat beacon on|off`, `cubesat restart <svc>` and `cubesat reboot`. It is a thin MQTT client publishing the same ground
 commands the dashboard and a LoRa uplink publish, and it holds no state of its own — `mission list`
 is the one command that touches the disk instead of the broker, read-only, because the dashboard
 does not run in `FLIGHT` and mosquitto may be what fell over. Only the always-on tier is enabled at

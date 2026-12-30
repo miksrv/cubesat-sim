@@ -31,6 +31,7 @@ from cubesat.cli.session import BrokerUnavailable, Session
 from cubesat.common import config
 from cubesat.common import profiles as profiles_module
 from cubesat.common.profiles import KNOWN_SERVICES, ProfileError
+from cubesat.common.topics import RESULT_DONE
 
 #: `8h`, `45m`, or a bare number of minutes. Accepted in the units a person
 #: thinks in — "the walk takes an hour, give it two" — and converted here,
@@ -224,27 +225,22 @@ def _restart(session: Session, service: str) -> tuple[int, list[str]]:
     ``sudo systemctl restart cubesat@adcs`` does the same thing and needs no
     broker, so why this exists: going through HOSTD means the action is logged
     beside every other thing root did, checked against the allowlist, and
-    reflected on ``host_status`` like a profile switch. A restart done behind
+    answered on ``command_result`` like a profile switch. A restart done behind
     HOSTD's back is one that does not appear in the account of what happened.
 
     The name is checked in ``main`` before the broker is contacted, for the same
     reason a profile typo is: the answer is on this disk.
     """
-    session.subscribe("host_status")
-    session.send("restart_service", service=service)
-    answer = session.await_message(
-        "host_status", lambda payload: isinstance(payload.get("units"), dict), timeout=20.0
-    )
+    session.subscribe("command_result")
+    answer = session.await_outcome(session.send("restart_service", service=service))
     if answer is None:
         return 1, [
             f"No answer about {service}. The command was published; OBC or HOSTD did not report.",
             "Check `journalctl -u cubesat-hostd -u cubesat@obc`.",
         ]
-    errors = answer.get("errors") or []
-    if errors:
-        return 1, [f"⚠ {error}" for error in errors]
-    state = (answer.get("units") or {}).get(f"cubesat@{service}.service")
-    return 0, [f"{service} restarted (now {state or 'unknown'})."]
+    if answer.get("status") != RESULT_DONE:
+        return 1, [f"⚠ {answer.get('message') or 'failed'}"]
+    return 0, [f"{answer.get('message') or f'{service} restarted'}."]
 
 
 def _reboot(session: Session) -> tuple[int, list[str]]:
@@ -267,29 +263,27 @@ def _beacon(session: Session, state: str) -> tuple[int, list[str]]:
     dashboard console send, and bounded by the same envelope.
 
     The profile decides whether the radio runs at all, so this cannot widen
-    anything: in ``MAINTENANCE`` it is refused by COMMS and the status below says
-    so rather than this tool pretending otherwise.
+    anything: in ``MAINTENANCE`` COMMS is not running, so nothing answers and
+    the lines below say so. Its last retained ``comms_status`` is still on the
+    broker there, which is why the answer is awaited and not that status.
 
     The parameter is ``beacon_enabled``; it was ``lora_enabled`` until
     2026-09-03. This tool ships with the satellite, so it sends the current name
     only — COMMS accepts the old one for clients that do not.
     """
-    session.subscribe("comms_status")
-    wanted = state == "on"
-    session.send("set_comms_config", beacon_enabled=wanted)
-    answer = session.await_message(
-        "comms_status", lambda payload: payload.get("beacon_enabled") is wanted, timeout=10.0
+    session.subscribe("command_result")
+    answer = session.await_outcome(
+        session.send("set_comms_config", beacon_enabled=state == "on"), timeout=10.0
     )
-    if answer is not None:
-        return 0, [f"Beacon {state}."]
-    # No confirmation: either COMMS is not running, or the profile forbids the
-    # radio and refused. Both are visible in what it last published.
-    seen = session.collect("comms_status", window=1.0).get("comms_status")
-    if seen is None:
-        return 1, ["COMMS published no status — is `cubesat@comms` running in this profile?"]
-    if not seen.get("lora_listening"):
+    if answer is None:
+        return 1, ["COMMS did not answer — is `cubesat@comms` running in this profile?"]
+    if answer.get("status") != RESULT_DONE:
+        return 1, [f"⚠ {answer.get('message') or 'failed'}"]
+    # COMMS takes the setting even where the profile keeps the radio off.
+    comms = session.collect("comms_status", window=1.0).get("comms_status") or {}
+    if state == "on" and comms.get("lora_listening") is False:
         return 1, ["This profile does not use the radio, so the beacon cannot be turned on."]
-    return 1, ["COMMS did not confirm the change."]
+    return 0, [f"Beacon {state}."]
 
 
 def _print(code: int, lines: list[str]) -> int:

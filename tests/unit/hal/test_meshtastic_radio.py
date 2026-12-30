@@ -364,6 +364,12 @@ def test_link_quality_fields_ride_along_when_the_packet_carries_them(bench, radi
     assert message.hops == 1
 
 
+def test_a_packet_on_its_last_relay_has_no_hop_limit_and_still_has_hops(bench, radio):
+    radio.probe()
+    bench.pub.deliver(text_packet("hello", hopStart=3))
+    assert radio.poll()[0].hops == 3
+
+
 def test_an_implausible_hop_arithmetic_is_withheld_rather_than_recorded(bench, radio):
     # A hopLimit above hopStart would read as negative hops: not a measurement,
     # a packet shaped differently from anything the inference understands.

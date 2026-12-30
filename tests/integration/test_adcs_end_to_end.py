@@ -99,7 +99,7 @@ def test_adcs_publishes_attitude_and_position_and_heartbeats(service_factory, mo
     monkeypatch.setattr(mock_gnss, "_ACQUIRE_SEC", 0.0)
     service, client = service_factory(AdcsService, imu=MockImu(), gnss=MockGnss())
     client.connect_ok()
-    client.deliver(TOPICS["obc_status"], {"status": "NOMINAL", "profile": "DEMO"})
+    client.deliver(TOPICS["obc_status"], {"status": "NOMINAL", "profile": "GROUND"})
     monkeypatch.setattr(type(service), "interval", property(lambda _self: 0.02))
 
     run_briefly(service)

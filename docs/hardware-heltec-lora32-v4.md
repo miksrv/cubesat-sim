@@ -152,7 +152,7 @@ meshtastic --port /dev/serial0 \
     --set lora.channel_num 45 \
     --set lora.hop_limit 6 \
     --set lora.config_ok_to_mqtt true
-cubesat profile hosted
+cubesat profile ground
 ```
 
 **The frequency slot moves with the preset, and that is the easy half to miss.** With

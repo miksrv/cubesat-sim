@@ -1,7 +1,7 @@
 """HOSTD — the hands. Root, and no opinions.
 
 Everything that decides runs unprivileged in OBC. HOSTD consumes a fixed
-vocabulary of six actions, executes them in a fixed order, and reports what it
+vocabulary of seven actions, executes them in a fixed order, and reports what it
 actually achieved. There is no policy in this file: no thresholds, no state
 machine, no notion of what a battery percentage or an expired TTL means. If
 something here starts looking like a decision, it belongs next door.
@@ -39,7 +39,6 @@ from __future__ import annotations
 import logging
 import math
 import queue
-import re
 import threading
 import time
 from collections.abc import Callable
@@ -58,7 +57,7 @@ from cubesat.common.profiles import (
 )
 from cubesat.common.service import Service
 from cubesat.common.states import NetworkMode, Profile
-from cubesat.common.topics import RESULT_DONE, RESULT_FAILED
+from cubesat.common.topics import RESULT_DONE, RESULT_FAILED, request_id_of
 from cubesat.hostd import executor as executor_module
 from cubesat.hostd.allowlist import DASHBOARD_UNIT, Allowlist, Refused, unit_for
 from cubesat.hostd.control_socket import ControlSocket
@@ -113,13 +112,6 @@ GROUND_COMMANDS = {
     RESTART_SERVICE: "restart_service",
     REBOOT: "reboot",
 }
-
-#: What a ``request_id`` may look like before it is logged or echoed. It arrives
-#: from a ground client — a browser may publish one — and HOSTD's log is the
-#: first thing an operator reads, so a value with a newline in it would forge
-#: lines in the account of what root did. Anything else is dropped, not escaped:
-#: an id is a correlation token, and one that is not a token correlates nothing.
-REQUEST_ID = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
 
 
 class _Outcome:
@@ -337,10 +329,7 @@ class HostdService(Service):
         and so there is one place to read when asking what HOSTD can be told.
         """
         with self._lock:
-            request_id = action.get("request_id")
-            if request_id is not None and not (
-                isinstance(request_id, str) and REQUEST_ID.fullmatch(request_id)
-            ):
+            if action.get("request_id") is not None and request_id_of(action) is None:
                 self.log.warning("dropping a malformed request_id")
                 action = {key: value for key, value in action.items() if key != "request_id"}
             result = self._dispatch(action)
@@ -750,7 +739,9 @@ class HostdService(Service):
         reason = _field(action, "reason")
         out = _Outcome(self.log)
         if self._noted is not None:
-            self._noted = replace(self._noted, ended_by="reboot", written_at=self._clock())
+            self._noted = replace(
+                self._noted, ended_by=last_profile.ENDED_BY_REBOOT, written_at=self._clock()
+            )
             try:
                 last_profile.write(config.LAST_PROFILE_FILE, self._noted)
             except OSError as exc:

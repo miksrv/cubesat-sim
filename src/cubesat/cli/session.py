@@ -35,7 +35,7 @@ from typing import Any
 import paho.mqtt.client as mqtt
 
 from cubesat.common import config
-from cubesat.common.topics import TOPICS, envelope
+from cubesat.common.topics import RESULT_ACCEPTED, TOPICS, envelope
 
 #: How long to wait for the broker's TCP connection and CONNACK.
 CONNECT_TIMEOUT_SEC = 5.0
@@ -82,6 +82,9 @@ class Session:
         self._apply_timeout = apply_timeout
         self._connected = False
         self._messages: dict[str, dict[str, Any]] = {}
+        #: Outcomes by request id. Every service answers on the one topic, so the
+        #: latest message there may be somebody else's.
+        self._outcomes: dict[str, dict[str, Any]] = {}
         self._client.on_connect = self._on_connect
         self._client.on_message = self._on_message
 
@@ -126,6 +129,13 @@ class Session:
             return
         if isinstance(payload, dict):
             self._messages[message.topic] = payload
+            request_id = payload.get("request_id")
+            if (
+                message.topic == TOPICS["command_result"]
+                and isinstance(request_id, str)
+                and payload.get("status") != RESULT_ACCEPTED
+            ):
+                self._outcomes[request_id] = payload
 
     # ── what a command asks for ─────────────────────────────────────────────
 
@@ -185,6 +195,18 @@ class Session:
         if self._wait(arrived, timeout if timeout is not None else self._apply_timeout):
             return self._messages[topic]
         return None
+
+    def await_outcome(self, request_id: str, timeout: float | None = None) -> dict[str, Any] | None:
+        """What became of the command sent as ``request_id``, or None on silence.
+
+        The ``command_result`` topic rather than a status one: a status is
+        retained, so the one from before the command would pass for its answer.
+        """
+        self._wait(
+            lambda: request_id in self._outcomes,
+            timeout if timeout is not None else self._apply_timeout,
+        )
+        return self._outcomes.get(request_id)
 
     # ── waiting ─────────────────────────────────────────────────────────────
 

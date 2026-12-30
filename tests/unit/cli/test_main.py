@@ -8,6 +8,8 @@ it says what happened, and it is not a success.
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 
 from cubesat.cli import main as cli
@@ -25,6 +27,15 @@ def broker(monkeypatch, fake_client):
 
     monkeypatch.setattr(cli, "Session", build)
     return fake_client
+
+
+def answer(broker, monkeypatch, command, status, message):
+    """HOSTD's answer to the next command, whose request id is fixed here."""
+    monkeypatch.setattr("cubesat.cli.session.uuid.uuid4", lambda: SimpleNamespace(hex="0" * 32))
+    broker.deliver(
+        TOPICS["command_result"],
+        {"request_id": "cli-00000000", "command": command, "status": status, "message": message},
+    )
 
 
 # ── the TTL a person types ──────────────────────────────────────────────────
@@ -148,7 +159,8 @@ def test_profile_with_no_name_shows_the_platform(broker, capsys):
     assert "GROUND" in capsys.readouterr().out
 
 
-def test_profile_with_a_name_publishes_the_switch(broker, capsys):
+def test_profile_with_a_name_publishes_the_switch(broker, monkeypatch):
+    answer(broker, monkeypatch, "set_profile", "done", "profile FLIGHT applied")
     broker.deliver(
         TOPICS["host_status"], {"profile": "FLIGHT", "profile_requested": "FLIGHT", "errors": []}
     )
@@ -177,49 +189,41 @@ def test_a_failure_goes_to_stderr_so_a_script_can_separate_them(broker, capsys):
 # ── the beacon ──────────────────────────────────────────────────────────────
 
 
-def test_beacon_on_asks_for_it_and_confirms_from_comms(broker, capsys):
+def test_beacon_on_asks_for_it_and_confirms_from_comms(broker, monkeypatch, capsys):
+    answer(broker, monkeypatch, "set_comms_config", "done", "beacon on")
     broker.deliver(TOPICS["comms_status"], {"beacon_enabled": True, "lora_listening": True})
     assert cli.main(["beacon", "on"]) == 0
-    published = broker.payloads(TOPICS["command"])[-1]
-    assert published["command"] == "set_comms_config"
-    assert published["params"] == {"beacon_enabled": True}
+    assert broker.payloads(TOPICS["command"])[-1]["params"] == {"beacon_enabled": True}
     assert "Beacon on." in capsys.readouterr().out
 
 
-def test_beacon_off_is_the_same_command_the_radio_sends(broker, capsys):
-    broker.deliver(TOPICS["comms_status"], {"beacon_enabled": False, "lora_listening": True})
-    assert cli.main(["beacon", "off"]) == 0
+def test_the_old_verb_still_works_from_a_shell_history(broker, monkeypatch):
+    # `lora on|off` was renamed to `beacon` on 2026-09-01, because turning it off
+    # never turned the radio off. The old spelling is an alias, not in the help:
+    # a command that worked last week should not answer "unknown".
+    answer(broker, monkeypatch, "set_comms_config", "done", "beacon off")
+    assert cli.main(["lora", "off"]) == 0
     assert broker.payloads(TOPICS["command"])[-1]["params"] == {"beacon_enabled": False}
 
 
-def test_beacon_in_a_profile_without_a_radio_says_why_it_cannot(broker, capsys):
-    # The profile is the envelope, and this tool does not pretend otherwise:
-    # MAINTENANCE frees the serial port, so there is nothing to turn on.
+def test_beacon_in_a_profile_without_a_radio_says_why_it_cannot(broker, monkeypatch, capsys):
+    answer(broker, monkeypatch, "set_comms_config", "done", "beacon on")
     broker.deliver(TOPICS["comms_status"], {"beacon_enabled": False, "lora_listening": False})
     assert cli.main(["beacon", "on"]) == 1
     assert "does not use the radio" in capsys.readouterr().err
 
 
-def test_beacon_with_no_comms_at_all_names_the_unit(broker, capsys):
+def test_a_retained_status_does_not_pass_for_an_answer(broker, capsys):
+    # MAINTENANCE: COMMS is stopped, and what it last said is still on the broker.
+    broker.deliver(TOPICS["comms_status"], {"beacon_enabled": True, "lora_listening": True})
     assert cli.main(["beacon", "on"]) == 1
     assert "cubesat@comms" in capsys.readouterr().err
 
 
-def test_a_beacon_change_that_is_not_confirmed_is_reported_as_unconfirmed(broker, capsys):
-    # COMMS is there and the radio is permitted, but no status came back saying
-    # the flag moved. Not claimed as success.
-    broker.deliver(TOPICS["comms_status"], {"beacon_enabled": False, "lora_listening": True})
+def test_a_refused_beacon_change_says_why(broker, monkeypatch, capsys):
+    answer(broker, monkeypatch, "set_comms_config", "refused", "not now")
     assert cli.main(["beacon", "on"]) == 1
-    assert "did not confirm" in capsys.readouterr().err
-
-
-def test_the_old_verb_still_works_from_a_shell_history(broker, capsys):
-    # `lora on|off` was renamed to `beacon` on 2026-09-01, because turning it off
-    # never turned the radio off. The old spelling is an alias, not in the help:
-    # a command that worked last week should not answer "unknown".
-    broker.deliver(TOPICS["comms_status"], {"beacon_enabled": True, "lora_listening": True})
-    assert cli.main(["lora", "on"]) == 0
-    assert broker.payloads(TOPICS["command"])[-1]["params"] == {"beacon_enabled": True}
+    assert "not now" in capsys.readouterr().err
 
 
 def test_the_help_leads_with_beacon_and_shows_the_old_name_as_an_alias(capsys):
@@ -234,19 +238,28 @@ def test_the_help_leads_with_beacon_and_shows_the_old_name_as_an_alias(capsys):
 # ── restart ─────────────────────────────────────────────────────────────────
 
 
-def test_restart_goes_through_hostd_rather_than_around_it(broker, capsys):
+def test_restart_goes_through_hostd_rather_than_around_it(broker, monkeypatch, capsys):
     # `sudo systemctl restart cubesat@adcs` does the same thing without a broker.
-    # Going through HOSTD is what puts the action in the same log, past the same
-    # allowlist, and onto host_status like a profile switch.
-    broker.deliver(
-        TOPICS["host_status"],
-        {"profile": "GROUND", "errors": [], "units": {"cubesat@adcs.service": "active"}},
-    )
+    # Going through HOSTD is what puts the action in the same log and past the
+    # same allowlist.
+    answer(broker, monkeypatch, "restart_service", "done", "adcs restarted")
     assert cli.main(["restart", "adcs"]) == 0
     published = broker.payloads(TOPICS["command"])[-1]
     assert published["command"] == "restart_service"
     assert published["params"] == {"service": "adcs"}
-    assert "adcs restarted (now active)" in capsys.readouterr().out
+    assert "adcs restarted." in capsys.readouterr().out
+
+
+def test_a_status_from_before_the_restart_is_not_its_answer(broker, monkeypatch, capsys):
+    # host_status is retained, and it used to be read as the confirmation: the
+    # command line said "restarted" before HOSTD had heard anything.
+    broker.deliver(
+        TOPICS["host_status"],
+        {"profile": "GROUND", "errors": [], "units": {"cubesat@adcs.service": "active"}},
+    )
+    answer(broker, monkeypatch, "restart_service", "accepted", "asking HOSTD to restart adcs")
+    assert cli.main(["restart", "adcs"]) == 1
+    assert "No answer about adcs" in capsys.readouterr().err
 
 
 def test_reboot_asks_once_and_waits_for_nothing(broker, capsys):
@@ -265,11 +278,8 @@ def test_restart_of_an_unknown_service_needs_no_broker(capsys):
     assert "Unknown service 'telegram'" in capsys.readouterr().err
 
 
-def test_a_restart_hostd_complained_about_is_not_a_success(broker, capsys):
-    broker.deliver(
-        TOPICS["host_status"],
-        {"profile": "GROUND", "errors": ["restart cubesat@dhs.service: unit failed"], "units": {}},
-    )
+def test_a_restart_hostd_complained_about_is_not_a_success(broker, monkeypatch, capsys):
+    answer(broker, monkeypatch, "restart_service", "failed", "restart dhs: unit failed")
     assert cli.main(["restart", "dhs"]) == 1
     assert "unit failed" in capsys.readouterr().err
 

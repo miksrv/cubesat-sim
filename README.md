@@ -238,7 +238,7 @@ Two things `DEPLOY` deliberately does **not** do. It does not require a GNSS fix
 | Payload science poll | 60 s | 300 s |
 | Telemetry row cadence | 30 s | 300 s |
 | Camera | permitted | refused |
-| LoRa TX | every cycle | every Nth cycle |
+| LoRa beacon | every 60 s | every 300 s |
 | CPU governor | `ondemand` | `powersave` |
 
 Notably, `LOW_POWER` and `SAFE` do **not** tear down the access point or the dashboard under `GROUND`: losing the display in front of an audience because the battery crossed a threshold would be the wrong behaviour, and the AP costs far less than the sensors it is throttling.
@@ -425,7 +425,7 @@ directory guaranteed to accumulate held the photographs least likely to be wante
 
 The flight recorder — the Data Handling Subsystem (the *OBDH* / mass-memory role on a real spacecraft). It subscribes to every status topic, assembles a row from the cached values plus system health metrics, writes it to SQLite, and purges rows past the retention horizon.
 
-**This is a deliberate split from COMMS**, where persistence used to live, and the reason is a use case: in `FLIGHT` and in `SAFE` the radio goes off, but the GNSS track must keep recording. With the database owned by the link service, turning off the link meant losing the recorder. It also keeps chart history out of a process that is busy doing radio I/O with timeouts.
+**This is a deliberate split from COMMS**, where persistence used to live, and the reason is a use case: the GNSS track must keep recording whatever happens to the radio: a flat or unplugged node, a restart of the link, a profile that transmits nothing. With the database owned by the link service, losing the link meant losing the recorder. It also keeps chart history out of a process that is busy doing radio I/O with timeouts.
 
 Whether a row may be written at all is decided by the **profile**; how often is decided by the **mission state**. (The pre-rewrite code gated writes on a ground-commanded `SCIENCE` state, which would mean `FLIGHT` recorded nothing unless someone remembered a command before leaving the house. The gate went first; the state itself followed on 2026-09-02, once it was clear nothing else had ever depended on it.)
 
@@ -506,9 +506,9 @@ trip".
 The only point of contact with the ground, in both directions — and, after the split above, *only* that. It no longer persists anything.
 
 - **LoRa** over a [Heltec WiFi LoRa 32 V4](docs/hardware-heltec-lora32-v4.md) running stock Meshtastic firmware, on `/dev/serial0` at 115200 via the `meshtastic` Python library. Meshtastic handles framing, CRC, retries and encryption, so the hand-rolled length+CRC framing of the old SC16IS752 driver is gone — and with it the register-level protocol that was never bench-verified.
-- **Uplink, unified** — a command arriving over LoRa is canonicalised into JSON and published onto `cubesat/command`. Nothing downstream needs to know which link it came in on, so a command relayed off the radio is handled exactly as one a laptop published on the LAN. This is what makes `FLIGHT` recoverable: `profile hosted` typed into a phone arrives as `set_profile` for free.
+- **Uplink, unified** — a command arriving over LoRa is canonicalised into JSON and published onto `cubesat/command`. Nothing downstream needs to know which link it came in on, so a command relayed off the radio is handled exactly as one a laptop published on the LAN. This is what makes `FLIGHT` recoverable: `profile ground` typed into a phone arrives as `set_profile` for free.
 - **Uplink, compact spellings only** — narrowed on 2026-09-03. What the radio accepts is the table in [`compact.py`](src/cubesat/comms/compact.py) and nothing else; hand-composed JSON used to be relayed byte for byte and is not any more. One parser for the air instead of two, so nothing is left that can disagree with `compact.py` about what a command is — and one fewer shape to keep the 240-byte budget honest for. What goes with it is narrow and worth naming: `set_profile` over the radio takes a profile and nothing else (no `ttl_minutes`, no `mission_label`, no `request_id`), and `delete_mission` — which has no compact spelling on purpose — is now unreachable over the air entirely. Every recovery verb is compact, so the `FLIGHT` path above is untouched.
-- **Uplink, from one mesh channel** — and only from `config.LORA_CHANNEL_INDEX`, the private `CubeSat` channel. The node's primary channel is the stock public one, so since the mesh preset change of 2026-09-02 the community mesh's chat reaches this radio — and the command vocabulary is ordinary English (`ping`, `photo`, `safe`, `profile flight`). Anything on another channel, a direct message included, is dropped in `_collect_uplink` **before** the `cubesat/comms/radio` publish: it reaches neither the command parser nor the `radio_log` session log, so it is never shown in the dashboard's Radio Link Log, never written to the card in `FLIGHT`/`DIAG`, and never travels inside a mission export. The refusal is **silent** — one line in the service log carrying the sender, the channel, the SNR and a byte count but not the text, and nothing transmitted back, not even an `err=` for a `!` line. Listening is untouched: `lora_listening` remains the profile's call and the inbox is polled in full. The credential is the channel's key rather than a node id, deliberately — a key is portable, so an operator whose own node is flat loads the channel URL onto another one, where a node allowlist would be a locked door with the key on the far side of it.
+- **Uplink, from one mesh channel** — and only from `config.LORA_CHANNEL_INDEX`, the private `CubeSat` channel. The node's primary channel is the stock public one, so since the mesh preset change of 2026-09-02 the community mesh's chat reaches this radio — and the command vocabulary is ordinary English (`ping`, `photo`, `safe`, `profile flight`). Anything on another channel, a direct message included, is dropped in `_collect_uplink` **before** the `cubesat/comms/radio` publish: it reaches neither the command parser nor the `radio_log` session log, so it is never shown in the dashboard's Radio Link Log, never written to the card in `FLIGHT`, and never travels inside a mission export. The refusal is **silent** — one line in the service log carrying the sender, the channel, the SNR and a byte count but not the text, and nothing transmitted back, not even an `err=` for a `!` line. Listening is untouched: `lora_listening` remains the profile's call and the inbox is polled in full. The credential is the channel's key rather than a node id, deliberately — a key is portable, so an operator whose own node is flat loads the channel URL onto another one, where a node allowlist would be a locked door with the key on the far side of it.
 
 **The radio carries a beacon, not the telemetry.** A Meshtastic message holds at most 240 bytes and a full telemetry packet is several hundred, so the choice was a compact field set or chunking. It is a compact beacon, for three reasons: one message is one complete observation, where a lost chunk voids a whole packet; LoRa airtime is slow and duty-cycle limited, so three messages per cycle costs three times as much of it; and the radio's job here is *alive, and where* — the full record is in DHS and gets collected when the satellite is back on a network.
 
@@ -542,7 +542,7 @@ brownout is likeliest.
 [The command vocabulary](#the-command-vocabulary) and only there; what COMMS does with it is this: a
 compact line is canonicalised into JSON *before* the relay, so every handler downstream sees one
 format; every accepted command is answered by a single out-of-schedule beacon carrying `re=<verb>`
-about ten seconds later; and the five query verbs are answered immediately from COMMS' own caches
+about ten seconds later (`reboot` at once, because ten seconds later the radio is going down); and the five query verbs are answered immediately from COMMS' own caches
 rather than relayed, because the data is already here.
 
 Four properties of that reply are worth stating here, because each one was a defect first:
@@ -555,7 +555,7 @@ Four properties of that reply are worth stating here, because each one was a def
   vocabulary into theirs before they can believe the answer.
 - **`photo` answers about the photograph**: `ok=1 kb=<size> seq=<frame>` read from PAYLOAD's own
   `payload_photo`, or `ok=0 err=state|nospace|camera` when the capture was refused — one word,
-  because a beacon field may not contain a space. Nothing published within the window is
+  because a beacon field may not contain a space (`err=failed` if PAYLOAD gave no word). Nothing published within the window is
   `err=noreply` and deliberately no `ok=`: silence is an observation, and `ok=0` would be a verdict
   on a capture COMMS never saw. A mission's own frames are excluded by `kind`, so a `!photo` is
   never answered with a picture the mission took by itself.
@@ -602,7 +602,7 @@ The satellite carries **no UI code**. This service serves a static build and rea
 | `/api/telemetry?limit=N` | **The current session**, newest first — the open mission from the database while one is being recorded, DASHBOARD's in-memory ring otherwise; `source` says which answered. Also where the page reads CPU, RAM, disk and uptime, which exist in no status message |
 | `/api/missions` | Every recorded session, newest first, from the stored summaries |
 | `/api/missions/<id>` | One mission: the summary, its telemetry oldest-first, its `attitude` samples and its `radio` traffic. The radio rows are there so a replay shows the link of the trip rather than leaving that one widget reading the live satellite |
-| `/api/missions/<id>/export` | The same body as a download — one endpoint backs both "keep a copy of this walk" and "produce the file the public demo replays". It carries no photographs; the two endpoints below are where those live |
+| `/api/missions/<id>/export` | The same body as a download — one endpoint backs both "keep a copy of this walk" and "produce a recording the ground station's `replay` build can play". It carries no photographs; the two endpoints below are where those live |
 | `/api/missions/<id>/photos`, `/api/photos/<id>/<name>` | The mission's photographs |
 | `/api/video` | Live camera video (MJPEG, for an `<img>`), passed through from PAYLOAD — see [Live video](#live-video). A refusal comes back as PAYLOAD gave it: `403` with a `reason_code` (`profile`, `state`, `camera`), `503` when busy or not running |
 | `/api/contract` | The [wire contract](#the-wire-contract) this satellite speaks, so a dashboard can tell it is talking to one newer than it was built against |
@@ -657,7 +657,7 @@ Two taps, no typing, and nothing to go wrong in front of an audience. A captive 
 | `common/topics.py` | The `TOPICS` dict and payload helpers |
 | `common/mqtt.py` | MQTTv5 client factory with exponential-backoff reconnect |
 | `common/cadence.py` | Mission state → poll interval, in one table instead of six hardcoded constants |
-| `common/log.py` | Rotating file + console logging to `/var/log/cubesat/<service>.log` |
+| `common/log.py` | Rotating file + console logging to `/var/log/cubesat/<service>.log`; journal only for HOSTD, which is root |
 | `common/metrics.py` | CPU / RAM / swap / disk / uptime / temperature via `psutil` |
 | `hal/interfaces.py` | `typing.Protocol` definitions — `IMU`, `GNSS`, `Environment`, `FuelGauge`, `Camera`, `Radio`. Structural typing, so drivers and fakes inherit nothing and a test fake is any object with the right methods |
 | `hal/registry.py` | The factory: `CUBESAT_MOCK_HARDWARE` decides whether `rpi` or `mock` implementations are handed out |
@@ -711,6 +711,7 @@ the battery started sagging, here is where the satellite went quiet.
 | `rows` | Telemetry row count, filled in on close |
 | `first_fix_at` | When GNSS first had a fix — null for an indoor session |
 | `distance_m` | Track length, computed on close |
+| `purged_at` | When retention removed the mission's rows and photographs; the mission row itself stays |
 | `notes` | Free text, for whatever the operator wants to add afterwards |
 
 `rows` and `distance_m` are derived values stored on the mission row on purpose: listing forty
@@ -778,7 +779,7 @@ resume is indistinguishable from one that never woke up.
 The decision is OBC's; `HOSTD` gains no judgement. It applies `default_profile` at boot exactly as
 it always has and publishes what the file said (`previous`) beside whether anything has asked for a
 profile since (`boot`). `last-profile` is JSON as of 2026-09-03 — profile, `written_at`, the
-absolute `ttl_expires_at`, `mission_label` and `resume_count` — and the older one-line spelling
+absolute `ttl_expires_at`, `mission_label`, `resume_count` and `ended_by` — and the older one-line spelling
 still parses, because a satellite upgraded in the field has that file on its card.
 
 Labels are for grouping, not identity — two runs labelled the same are still two missions. Photos
@@ -869,16 +870,16 @@ All topic strings are defined in `src/cubesat/common/topics.py` (`TOPICS` dict).
 
 | `TOPICS` key | Topic string | Publisher | On-satellite subscribers | Retained |
 |---|---|---|---|---|
-| `command` | `cubesat/command` | any ground client, or COMMS relaying an uplink | OBC, PAYLOAD, COMMS | no |
+| `command` | `cubesat/command` | any ground client, or COMMS relaying an uplink | OBC, PAYLOAD, COMMS, DHS | no |
 | `command_result` | `cubesat/command/result` | whichever service handled the command (OBC, HOSTD, PAYLOAD, COMMS, DHS) | — (ground clients only) | no |
 | `host_command` | `cubesat/host/command` | OBC | HOSTD | no |
-| `host_status` | `cubesat/host/status` | HOSTD | OBC, DHS | **yes** |
+| `host_status` | `cubesat/host/status` | HOSTD | OBC, DHS, COMMS | **yes** |
 | `obc_status` | `cubesat/obc/status` | OBC | EPS, ADCS, PAYLOAD, DHS, COMMS | **yes** |
 | `eps_status` | `cubesat/eps/status` | EPS | OBC, DHS, COMMS | **yes** |
 | `adcs_status` | `cubesat/adcs/status` | ADCS | OBC, PAYLOAD, DHS, COMMS | no |
 | `payload_status` | `cubesat/payload/status` | PAYLOAD | OBC | **yes** |
 | `payload_data` | `cubesat/payload/data` | PAYLOAD | DHS, COMMS | no |
-| `payload_photo` | `cubesat/payload/photo` | PAYLOAD | — (browsers and ground clients only) | **yes** |
+| `payload_photo` | `cubesat/payload/photo` | PAYLOAD | COMMS (for the `photo` reply) | **yes** |
 | `dhs_status` | `cubesat/dhs/status` | DHS | OBC, PAYLOAD, COMMS, DASHBOARD | **yes** |
 | `dhs_telemetry` | `cubesat/dhs/telemetry` | DHS | DASHBOARD | **yes** |
 | `comms_status` | `cubesat/comms/status` | COMMS | OBC | **yes** |
@@ -1301,7 +1302,7 @@ coming:
 
 **Two spellings of the same no, and both are needed.** `reason` is the sentence a person reads, with
 the numbers in it — which state refused, how many megabytes are left. `reason_code` is one word
-(`state`, `nospace`, `camera`, defined in `payload/camera.py`) and it exists because the sentence
+(`state`, `nospace`, `camera`, defined in `common/topics.py`) and it exists because the sentence
 cannot cross the radio: a beacon field may not contain a space, so `!photo`'s ack carries the code
 as `err=nospace` while the dashboard carries the sentence. Added 2026-09-03 with that ack.
 
@@ -1437,8 +1438,7 @@ other channel is refused ahead of this publish and appears nowhere here — see
 ```
 
 Link-quality fields are null where the node did not report them — `rssi` is absent on some
-packets, and `hops` (mesh hops to arrival, 0 = heard directly) is derived from packet fields not
-yet exercised on the bench. A failed transmission is published with `sent: false` rather than
+packets, and `hops` counts the relays a message took, 0 being heard directly. A failed transmission is published with `sent: false` rather than
 suppressed: it spent no airtime, but it says something about the link that a log without it would
 paper over.
 
@@ -1491,8 +1491,8 @@ null when the table could not be counted. Unknown is reported as unknown rather 
 on this topic would read as an empty recorder rather than as a recorder that could not look.
 
 `mission.id` **and `database` together** are what PAYLOAD files photographs under, which is why this
-message is retained and published promptly on any mission change. Not the id alone: both databases
-issue mission ids from 1, so the pair is what names a directory (see
+message is retained and published promptly on any mission change. Not the id alone: an id
+names a directory only within its own database, so the pair is what is published (see
 [Mission Sessions](#mission-sessions)). PAYLOAD takes them from this one message so they cannot
 get out of step, and treats a mission arriving without a database as no mission — the same
 withholding a non-integer id gets. `recording: false` is what OBC's `CRITICAL` path waits for
@@ -1547,6 +1547,7 @@ not here, it does not exist.
 | What is being recorded | `mission` | — | `get_mission` | COMMS |
 | The whole telemetry bundle | `telemetry` — **console only**, not over the radio: the answer is far past 240 bytes | — | `get_telemetry` | COMMS |
 | Restart one service | `restart adcs` | `cubesat restart adcs` | `restart_service` `{service}` | OBC relays it; HOSTD executes it against the allowlist |
+| Restart the Raspberry Pi | `reboot` — not offered by the field dashboard | `cubesat reboot` | `reboot` | OBC, which asks HOSTD 15 s later; the satellite comes back in `GROUND` |
 | Erase one recorded mission | — | — | `delete_mission` `{mission_id}` | DHS |
 
 Three read-only commands exist in the shell alone. They publish nothing: they read the retained
@@ -1572,8 +1573,10 @@ air rather than two. Concretely, over the radio `set_profile` carries a profile 
 the TTL comes from the profile's own definition and an unlabelled mission is named after the minute
 it started, which is exactly what a walk-to-work `profile flight` relies on — and `delete_mission`,
 alone in having no short line, is now unreachable over the air at all. Every command still works
-identically over MQTT, where the dashboard, the CLI and any other broker client publish the full
-JSON in the fourth column. An uplink that is neither a compact line nor answerable gets one line in
+over MQTT, where the dashboard, the CLI and any other broker client publish the full JSON in the
+fourth column. The five questions (`ping` to `get_mission`) are answered there on
+`cubesat/command/result`, with the same fields the radio reply carries in `message`; the
+dashboard's own console answers them from what it already has on the page. An uplink that is neither a compact line nor answerable gets one line in
 the service log and no airtime; it is behind the private-channel filter, so the likeliest sender is
 an operator reaching for last week's spelling, and that log line is the trace they will look for.
 
@@ -1584,7 +1587,8 @@ an operator reaching for last week's spelling, and that log line is the trace th
 ```
 
 `request_id` is optional and echoed back on whatever topic answers, so a client can tell its own
-reply from somebody else's. It is deliberately **not** echoed over the radio: the airtime costs more
+reply from somebody else's. Up to 64 letters, digits, `_`, `.`, `:` and `-`; any other id is dropped and
+the answer comes without it. It is deliberately **not** echoed over the radio: the airtime costs more
 than the disambiguation is worth when there is one operator with one phone.
 
 **`restart_service` names a subsystem, never a systemd unit.** The translation into
@@ -1857,8 +1861,10 @@ cubesat-sim/
 │       │   ├── service.py          #   class Service — MQTT, heartbeat, cadence, SIGTERM
 │       │   ├── config.py           #   config.yaml + env, resolved paths
 │       │   ├── profiles.py         #   profiles.yaml loading and validation
-│       │   ├── states.py           #   Profile, MissionState, EndReason, Persistence
+│       │   ├── states.py           #   Profile, MissionState, NetworkMode, EndReason, Persistence
 │       │   ├── topics.py           #   the TOPICS dict and the payload envelope
+│       │   ├── contract.py         #   the shape of every payload, as JSON Schema
+│       │   ├── battery.py          #   volts to an inferred percentage, for display only
 │       │   ├── mqtt.py             #   MQTTv5 factory, backoff, last will
 │       │   ├── cadence.py          #   mission state → poll interval
 │       │   ├── last_profile.py     #   the last-profile file: what the run before this one did
@@ -1892,12 +1898,13 @@ cubesat-sim/
 │       │
 │       ├── eps/                    # read the gauge and the mains pin
 │       │   ├── service.py
-│       │   └── slopes.py          #   %/h and mV/h as least-squares slopes over history
+│       │   └── slopes.py          #   mV/h and %/h as least-squares slopes over history
 │       ├── adcs/                   # service.py — orientation and position
 │       │
 │       ├── payload/
 │       │   ├── service.py
 │       │   ├── camera.py           #   capture policy, mission cadence, filing, disk floor
+│       │   ├── live.py             #   live video on loopback, only while somebody watches
 │       │   └── science.py          #   SEN0501 readings, normalised
 │       │
 │       ├── dhs/                    # the flight recorder
@@ -1919,6 +1926,8 @@ cubesat-sim/
 │       │   ├── live.py             #   the bounded ring of dhs_telemetry rows
 │       │   └── service.py          #   lifecycle; follows DHS' current database
 │       │
+│       ├── contract/               # `python -m cubesat.contract` writes contract.json
+│       │
 │       └── cli/                    # the `cubesat` console script
 │           ├── main.py             #   argument parsing and dispatch
 │           ├── session.py          #   one short-lived broker connection, no state of its own
@@ -1932,10 +1941,12 @@ cubesat-sim/
 │
 ├── config/
 │   ├── config.yaml                 # broker, cadence, beacon intervals, retention, camera
-│   └── profiles.yaml               # the six profiles + the external unit registry
+│   ├── profiles.yaml               # the three profiles
+│   ├── mosquitto/                  # the broker's two listeners and the browser ACL
+│   └── tmpfiles.d/                 # who owns the runtime directories
 │
 ├── systemd/                        # cubesat@.service template, hostd and dashboard units
-├── scripts/install.sh
+├── scripts/                        # install.sh, deploy-dashboard.sh
 ├── docs/                           # concept.md, architecture.md, hardware-*.md
 └── hardware/                       # models/ and photos/
 ```
@@ -1951,7 +1962,7 @@ Runtime data lives **outside the checkout**, created by systemd rather than by h
 | `/run/cubesat-hostd/` | `hostd.sock`, `current-profile` — root's, `0755 root:root` | `config/tmpfiles.d/cubesat.conf` |
 | `/var/log/cubesat/` | `<service>.log`, rotating | `config/tmpfiles.d/cubesat.conf` |
 
-The first three are owned by the `cubesat` service account, mode `2775`, and are created by
+`/var/lib/cubesat/`, `/run/cubesat/` and `/var/log/cubesat/` are owned by the `cubesat` service account, mode `2775`, and are created by
 `systemd-tmpfiles` at boot rather than by the units' `StateDirectory`/`RuntimeDirectory`/
 `LogsDirectory`. The reason is that those directives re-apply the *starting unit's own* user to the
 directory tree every time it starts, and `cubesat-hostd` runs as root over the same three paths, so
@@ -1983,8 +1994,8 @@ laptop.
 Two conventions worth stating because they are easy to erode:
 
 - **`__init__.py` files stay empty.** No re-exports. `hostd` runs as root, and it must not pull
-  `paho`, `yaml`, `smbus2` and the whole HAL into that process through a chain of package
-  initialisers. The verbose explicit import is the point.
+  `smbus2` and the whole HAL into that process through a chain of package initialisers (it does use
+  `paho` and `yaml`, by explicit import). The verbose explicit import is the point.
 - **The `cubesat@.service` template** covers the six identical units. Eight near-identical unit
   files drift; one template cannot. `hostd` and `dashboard` stay separate — different privileges,
   different dependencies.
@@ -2164,7 +2175,7 @@ pytest --cov --cov-report=term-missing
 ```
 
 `install.sh` creates the `cubesat` system account the services run as, adds you to its group,
-installs `config/tmpfiles.d/cubesat.conf` and creates the three runtime directories from it, hands
+installs `config/tmpfiles.d/cubesat.conf` and creates the runtime directories from it, hands
 the checkout to `<you>:cubesat`, creates a virtualenv at `./venv`, runs `pip install -e .`, copies
 the unit files to `/etc/systemd/system/`, and enables the always-on tier (`cubesat-hostd`,
 `cubesat@obc`, `cubesat@eps`). Everything else is started and stopped by `HOSTD` as a profile is
@@ -2300,7 +2311,7 @@ or answered badly (a profile that applied only in part is `1`, and says what app
 command line was wrong.
 
 Individual units should not normally be started by hand — a profile is the unit of operation. For
-debugging, they run directly from the project root so that `src` is importable as a package:
+debugging, they run directly:
 
 ```bash
 source venv/bin/activate
@@ -2323,7 +2334,7 @@ Configuration is split three ways by how often it changes and how secret it is:
 | Where | What | Committed |
 |---|---|---|
 | [`config/config.yaml`](config/config.yaml) | Runtime defaults: broker, intervals, cadence per mission state, camera resolution, the resume fences | ✅ |
-| `config/profiles.yaml` | Platform profile definitions and the external-unit registry | ✅ |
+| `config/profiles.yaml` | Platform profile definitions | ✅ |
 | `.env` / environment | Per-deployment values and **all secrets** | ❌ never |
 
 Environment variables override `config.yaml`. Secrets are environment-only and must never be
@@ -2391,8 +2402,8 @@ up hunting a network that is not there, and lose the rest of the track. That is 
 satellite.
 
 Ending a trip is a person's decision, and the three ways above are all a person exercising it.
-`EPS` still reports `external_power`, and the power policy uses it — together with the voltage and
-charge slopes, never the pin alone — to suppress the power-driven descents; it changes no profile
+`EPS` still reports `external_power`, and the power policy uses it — together with the measured
+voltage slope, never the pin alone — to suppress the power-driven descents; it changes no profile
 anywhere.
 
 ### Environment variables
@@ -2420,7 +2431,7 @@ CUBESAT_MOCK_HARDWARE=0
 | `DASHBOARD_PORT` | `80` | Port the local dashboard listens on. 80 since 2026-09-05, so that `http://cubesat.local` and `http://192.168.66.1/` — the addresses on the demo card and the access-point sticker — need no port; the unit grants the service `CAP_NET_BIND_SERVICE` and nothing else. A development run on a laptop sets something above 1024 |
 | `DHS_RETENTION_DAYS` | `30` (from `retention.days`) | Telemetry rows and attitude samples older than this are purged, and their missions' photos with them |
 | `DHS_ATTITUDE_MIN_INTERVAL_SEC` | `1.0` (from `dhs.attitude_min_interval_sec`) | Floor on how often one attitude sample is recorded. One ceiling across every profile. Costs card writes, never bus time |
-| `PHOTO_MISSION_INTERVAL_SEC` | `300` (from `photos.mission_interval_sec`) | How often an open mission photographs by itself. There is no command and no interval on the wire; frames stop when the mission closes |
+| `PHOTO_MISSION_INTERVAL_SEC` | `30` (from `photos.mission_interval_sec`) | How often an open mission photographs by itself. There is no command and no interval on the wire; frames stop when the mission closes |
 | `DASHBOARD_LIVE_ROWS` | `720` (from `dashboard.live_history_rows`) | How many published telemetry rows DASHBOARD keeps in memory. The charts' whole history in the profiles that record nothing — about six hours at the 30 s `NOMINAL` cadence |
 | `CUBESAT_AP_SSID` | `cubesat` | Read by `scripts/install.sh` only, when it creates the access point's connection. Nothing reads it at runtime: HOSTD asks NetworkManager what is actually being broadcast |
 | `CUBESAT_AP_PASSWORD` | unset | The access point's pre-shared key, at install time. **A secret, so it is here and never in YAML** — NetworkManager stores it at 0600 under `/etc/NetworkManager/system-connections/`. Without it the install step is skipped, and a `GROUND` that finds no saved network reports an error instead of raising the access point, until the connection is created by hand |
@@ -2430,11 +2441,17 @@ CUBESAT_MOCK_HARDWARE=0
 | `CUBESAT_SEN0501_REVISION` | unset | `v1` or `v3`. Unset means the UV index is withheld rather than guessed — see [`payload/data`](#cubesatpayloaddata) |
 | `CUBESAT_HOSTD_STATE_DIR`, `CUBESAT_HOSTD_RUN_DIR` | `/var/lib/cubesat-hostd`, `/run/cubesat-hostd` | Root's own directories: `last-profile`; `hostd.sock` and `current-profile`. Only a test or a laptop run moves them |
 | `CUBESAT_MOCK_HOST` | `0` | `1` selects HOSTD's no-op executor — nothing is started, stopped or reconfigured. A separate axis from the HAL: running the whole stack on a laptop needs both |
-| `CUBESAT_DATA_DIR` | `/var/lib/cubesat` | Database, photos and the `last-profile` marker. Point it at `./data` for development |
+| `CUBESAT_DATA_DIR` | `/var/lib/cubesat` | Database and photos. Point it at `./data` for development |
 | `CUBESAT_DASHBOARD_ROOT` | `/var/lib/cubesat/dashboard` | Where the deployed React build is served from |
 | `CUBESAT_CONFIG_DIR` | `/etc/cubesat`, else the repo's `config/` | Where `config.yaml` and `profiles.yaml` are read from |
-| `CUBESAT_RUN_DIR` | `/run/cubesat` | Bus lock and the HOSTD socket |
+| `CUBESAT_RUN_DIR` | `/run/cubesat` | Bus lock, and the photograph taken with no mission open |
 | `CUBESAT_LOG_DIR` | `/var/log/cubesat` | Rotating log files |
+| `CUBESAT_LOG_LEVEL` | `INFO` (from `logging.level`) | How much the services log |
+| `CUBESAT_I2C_BUS` | `1` | The bus the sensors are on |
+| `CUBESAT_VIDEO_PORT` | `8091` (from `video.port`) | Loopback port PAYLOAD serves live video on |
+| `EPS_LEVEL_WINDOW_SEC` | `120` (from `eps.level_window_sec`) | Window of the median voltage the power policy compares |
+| `EPS_CHARGE_RATE_WINDOW_SEC`, `EPS_CHARGE_RATE_MIN_SPAN_SEC` | `600`, `300` (from `eps`) | Window of the slopes, and the history needed before one is published |
+| `CUBESAT_RESUME_MAX_CONSECUTIVE`, `CUBESAT_RESUME_SETTLE_SEC`, `CUBESAT_RESUME_EVIDENCE_TIMEOUT_SEC` | `3`, `300`, `60` (from `resume`) | The fences around a `FLIGHT` resuming itself |
 
 The mock HAL takes a few knobs of its own, which is how the power-driven states
 are reached without waiting for a real battery to drain:
@@ -2455,8 +2472,8 @@ satellite. Nothing reads them now, so leaving one in a `.env` has no effect.
 
 ## Logs
 
-Each service writes rotating logs to `/var/log/cubesat/<service>.log` (10 MB per file, 5 files
-retained). As systemd units they are also in the journal:
+Each service but one writes rotating logs to `/var/log/cubesat/<service>.log` (10 MB per file, 5
+files retained). HOSTD runs as root and logs to the journal only. The rest are there too:
 
 ```bash
 journalctl -u cubesat-hostd.service -f      # profile changes and what they actually did

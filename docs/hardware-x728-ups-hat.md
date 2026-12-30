@@ -55,7 +55,7 @@ Exact pin usage depends on the board revision (v1.2/v1.3 vs. v2.0+) — check si
 2. **Install I2C tooling and Python bindings:**
    ```bash
    sudo apt-get install -y i2c-tools python3-smbus
-   pip install smbus2 RPi.GPIO
+   pip install -e '.[rpi]'   # not RPi.GPIO: pip's copy hides the apt one that works
    ```
 3. **Verify the fuel gauge is visible on the bus:**
    ```bash
@@ -104,7 +104,7 @@ print(f"Battery: {percent}% @ {voltage}V, external_power={external_power}")
 **Run the EPS service directly:**
 ```bash
 source venv/bin/activate
-PYTHONPATH=. python -m src.eps.main
+python -m cubesat.eps
 ```
 
 ## The DS1307 at 0x68
@@ -233,7 +233,7 @@ What this changes:
   "not draining", and a constant `−0.208` satisfied that unconditionally, so the clause meant to
   notice a failed charger could never fire. Fixed the same day: the driver no longer reads `0x16` and
   reports no rate; **EPS computes `charge_rate` itself** as a least-squares slope over ten minutes
-  of `SOC` readings (`eps/charge_rate.py`), publishing `null` until it has five minutes of history
+  of `SOC` readings (`eps/slopes.py` today), publishing `null` until it has five minutes of history
   and again after the mains pin changes. With the rate a real measurement, the second half of the
   check means something again.
 - The driver file is still named `max17048.py`; the register map it actually uses (`VCELL`, `SOC`,

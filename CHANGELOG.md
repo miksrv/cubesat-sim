@@ -14,6 +14,7 @@ Questions answered over MQTT, a command line that waits for the real outcome, an
 - `cubesat restart`, `cubesat profile` and `cubesat beacon` wait for the satellite's own answer instead of trusting an older status
 - Turning the beacon on or off with a wrong value is refused instead of being reported as done
 - A radio message that used its last relay now shows how many relays it took
+- The first system reading asked over MQTT shows the real CPU load, not zero
 - Newer versions of all Python libraries
 - Documentation brought in line with the code
 

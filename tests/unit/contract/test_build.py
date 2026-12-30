@@ -9,8 +9,12 @@ import pytest
 from cubesat.common import contract
 from cubesat.common.topics import RETAINED, TOPICS
 from cubesat.comms import compact
+from cubesat.comms import service as comms
 from cubesat.contract import __main__ as entry
 from cubesat.contract import build
+from cubesat.dhs import service as dhs
+from cubesat.obc import commands
+from cubesat.payload import service as payload
 
 
 def test_the_document_carries_both_versions_and_every_public_topic():
@@ -40,6 +44,12 @@ def test_every_radio_verb_is_in_the_contract():
         line["line"].split()[0] for entry_ in build.build()["commands"] for line in entry_["lines"]
     }
     assert spelled == set(compact._TABLE) - {"lora"}
+
+
+def test_every_command_has_a_service_that_handles_it():
+    # A command in the document that nobody listens for is a console left waiting.
+    handled = commands.HANDLED | comms.HANDLED | payload.HANDLED | dhs.HANDLED
+    assert handled == {entry_["command"] for entry_ in contract.COMMANDS}
 
 
 def test_commands_without_a_compact_spelling_have_no_radio_path():

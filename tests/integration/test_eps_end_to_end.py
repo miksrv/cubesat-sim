@@ -33,7 +33,7 @@ def test_eps_publishes_battery_telemetry_and_heartbeats(service_factory, monkeyp
     service, client = service_factory(EpsService, monitor=MockPowerMonitor())
     client.connect_ok()
     # NOMINAL rather than no state, so the cadence is short enough to observe.
-    client.deliver(TOPICS["obc_status"], {"status": "NOMINAL", "profile": "DEMO"})
+    client.deliver(TOPICS["obc_status"], {"status": "NOMINAL", "profile": "GROUND"})
     monkeypatch.setattr(type(service), "interval", property(lambda _self: 0.02))
 
     run_briefly(service)

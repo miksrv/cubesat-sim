@@ -24,7 +24,9 @@ JSON Schema (draft 2020-12), and two things keep it honest:
 **Versioning.** ``CONTRACT_VERSION`` is semver for the wire, separate from the
 package version. Removing or renaming a field, topic, enum value or command, or
 changing a field's type, is a **major** change: an older dashboard would break.
-Adding one is **minor**. Wording is a patch.
+Adding one is **minor**. Wording is a patch. Correcting a schema to admit a null
+the services were already sending is minor too: the wire did not change, and a
+reader that could not take the null was already broken.
 
 What is deliberately not here: ``cubesat/host/command`` (OBC to HOSTD, root's
 inbox, which no ground client may write and none needs to read) and the
@@ -41,6 +43,8 @@ from __future__ import annotations
 from typing import Any
 
 from cubesat.common.states import (
+    START_COMMAND,
+    START_RESUME,
     EndReason,
     MissionState,
     NetworkMode,
@@ -59,7 +63,7 @@ from cubesat.common.topics import (
 )
 
 #: Semver for the wire. See the module docstring for what bumps which part.
-CONTRACT_VERSION = "1.3.0"
+CONTRACT_VERSION = "1.4.0"
 
 Schema = dict[str, Any]
 
@@ -123,7 +127,7 @@ MISSION_STATES = _values(MissionState)
 NETWORK_MODES = [*_values(NetworkMode), "unknown"]
 PERSISTENCE = _values(Persistence)
 END_REASONS = _values(EndReason)
-START_REASONS = ["command", "resume"]
+START_REASONS = [START_COMMAND, START_RESUME]
 COMMAND_RESULTS = list(RESULT_STATUSES)
 
 VECTOR3 = obj({"x": NUMBER, "y": NUMBER, "z": NUMBER}, null=True)
@@ -445,7 +449,7 @@ PAYLOADS: dict[str, Schema] = {
             "last_delete": obj(
                 {
                     "at": NUMBER,
-                    "request_id": STRING,
+                    "request_id": STRING_N,
                     "mission_id": INTEGER_N,
                     "ok": BOOLEAN,
                     "error": STRING_N,
@@ -497,7 +501,7 @@ PAYLOADS: dict[str, Schema] = {
                     "direction": enum(["rx"]),
                     "text": STRING,
                     "bytes": INTEGER,
-                    "sender": STRING,
+                    "sender": STRING_N,
                     "snr": NUMBER_N,
                     "rssi": NUMBER_N,
                     "hops": INTEGER_N,
@@ -543,8 +547,8 @@ PAYLOADS: dict[str, Schema] = {
 #: is what the radio actually relays — not what this table believes. A command
 #: with no lines has no radio path (``get_telemetry``: the answer is far past
 #: 240 bytes; ``delete_mission``: deliberately, see CLAUDE.md). ``query`` marks
-#: the verbs COMMS answers from its own caches without a relay, which a console
-#: answers locally the same way.
+#: the verbs COMMS answers from its own caches: on the air, and over MQTT as the
+#: message of a ``command_result``. A console may answer them from what it has.
 COMMANDS: list[dict[str, Any]] = [
     {
         "command": "set_profile",

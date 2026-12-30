@@ -44,7 +44,7 @@ that would otherwise be indistinguishable from a trip:
    let it through.
 
 Every refusal carries a reason, and the reason is transmitted (`comms/service.py`
-→ `_boot_beacon`). A satellite that silently declines to resume is
+→ `_on_boot_report`). A satellite that silently declines to resume is
 indistinguishable from one that never woke up, which is the same silence the ack
 work closed on 2026-09-03.
 """
@@ -53,17 +53,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from cubesat.common.last_profile import ENDED_BY_REBOOT
 from cubesat.common.states import Profile
 
 #: The profiles a reset may put the satellite back into. See condition 2.
 RESUMABLE: frozenset[Profile] = frozenset({Profile.FLIGHT})
 
-#: What ``obc_status.mission_start_reason`` carries, and what DHS writes into
-#: ``missions.start_reason``. Two values, and the pair is the point: a mission
-#: that began as a resume is half of a trip whose other half is already in the
-#: archive.
-START_COMMAND = "command"
-START_RESUME = "resume"
 
 #: Why a resume was not taken. Transmitted, so they are short enough for a
 #: 240-byte line and plain enough to read on a phone.
@@ -131,7 +126,7 @@ def candidate_from(
     # From here the interrupted profile is one this satellite would resume, so
     # every exit below carries it and is therefore worth saying out loud.
     name = profile.value
-    if previous.get("ended_by") == "reboot":
+    if previous.get("ended_by") == ENDED_BY_REBOOT:
         return Verdict(resumed=False, reason=REBOOT, previous=name)
     count = previous.get("resume_count")
     count = count if isinstance(count, int) and not isinstance(count, bool) else 0

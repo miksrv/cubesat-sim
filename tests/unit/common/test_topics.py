@@ -1,6 +1,6 @@
 import json
 
-from cubesat.common.topics import RETAINED, TOPICS, envelope
+from cubesat.common.topics import RETAINED, TOPICS, command_of, envelope
 
 
 def test_every_topic_lives_under_the_cubesat_prefix():
@@ -26,3 +26,12 @@ def test_envelope_stamps_a_timestamp_and_keeps_fields():
 def test_envelope_lets_a_caller_override_the_timestamp():
     data = json.loads(envelope(timestamp=1.0))
     assert data["timestamp"] == 1.0
+
+
+def test_a_command_is_ours_only_when_it_is_handled_here():
+    payload = {"command": "take_photo", "request_id": "r-1", "params": {"overlay": True}}
+    assert command_of(payload, ("take_photo",)) == ("take_photo", "r-1", {"overlay": True})
+    assert command_of(payload, ("delete_mission",)) is None
+    assert command_of({"command": 7}, ("take_photo",)) is None
+    # Parameters that are not an object are no parameters.
+    assert command_of({"command": "ping", "params": [1]}, ("ping",)) == ("ping", None, {})

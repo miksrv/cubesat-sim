@@ -219,7 +219,6 @@ def test_the_calibration_status_travels_as_json_because_it_explains_a_null_yaw()
 
 def test_a_written_row_lands_in_the_table(conn, recorder):
     assert recorder.write(row()) is True
-    assert recorder.written == 1
     assert recorder.count() == 1
     assert conn.execute("SELECT mission_id FROM telemetry").fetchone()["mission_id"] == 42
 
@@ -233,7 +232,6 @@ def test_a_failed_write_is_survived_and_counted_rather_than_raised(conn, recorde
 
     assert landed is False
     assert recorder.failed == 1
-    assert recorder.written == 0
     assert "the mission stays open" in caplog.text
 
 
@@ -242,7 +240,7 @@ def test_the_recorder_keeps_working_after_a_failed_write(conn, recorder):
     # point: one bad write must cost one row and not the rest of the mission.
     recorder.write(row(mission_id=999))
     assert recorder.write(row()) is True
-    assert (recorder.written, recorder.failed) == (1, 1)
+    assert (recorder.count(), recorder.failed) == (1, 1)
 
 
 def test_a_write_against_a_closed_database_is_survived_too(conn, recorder, caplog):
@@ -325,8 +323,8 @@ def test_a_sample_survives_a_gnss_only_message():
 
 
 def test_samples_inside_the_floor_are_dropped_before_they_cost_anything():
-    # The decimation is what keeps DIAG — where ADCS runs at 10 Hz — from
-    # writing ten rows a second to the card. Measured against the last sample
+    # The decimation is what keeps ADCS, at 2 Hz or faster, from writing
+    # a row per sample to the card. Measured against the last sample
     # kept, not the last one offered.
     buf = buffer(min_interval=1.0)
     assert buf.offer(sample(100.0)) is True
@@ -334,7 +332,6 @@ def test_samples_inside_the_floor_are_dropped_before_they_cost_anything():
     assert buf.offer(sample(100.9)) is False
     assert buf.offer(sample(101.0)) is True
     assert [s["t"] for s in buf.drain()] == [100.0, 101.0]
-    assert buf.decimated == 2
 
 
 def test_the_floor_is_computed_from_the_configured_interval_and_not_a_literal():
@@ -364,7 +361,6 @@ def test_the_buffer_is_bounded_and_drops_the_oldest():
     for t in range(6):
         buf.offer(sample(float(t)))
     assert [s["t"] for s in buf.drain()] == [3.0, 4.0, 5.0]
-    assert buf.overflowed == 3
 
 
 def test_draining_leaves_the_buffer_empty():
@@ -411,7 +407,7 @@ def test_a_batch_that_fails_lands_none_of_it(conn, recorder, caplog):
 def test_attitude_is_counted_apart_from_telemetry_rows(conn, recorder):
     recorder.write(row())
     recorder.write_attitude([sample(1.0), sample(2.0)])
-    assert (recorder.written, recorder.attitude_written) == (1, 2)
+    assert recorder.attitude_written == 2
     # count() is still the telemetry table: one row, not three.
     assert recorder.count() == 1
 
@@ -452,7 +448,6 @@ def test_the_radio_buffer_is_bounded_and_drops_the_oldest():
     buf = RadioBuffer(capacity=2)
     for t in (1.0, 2.0, 3.0):
         buf.offer(radio_row(t))
-    assert buf.overflowed == 1
     assert [e["t"] for e in buf.drain()] == [2.0, 3.0]
 
 

@@ -84,7 +84,7 @@ def test_payload_publishes_science_and_heartbeats_through_the_run_loop(
     monkeypatch.setattr(config, "HEARTBEAT_INTERVAL_SEC", 0.01)
     service, client, _ = build(service_factory, monkeypatch, tmp_path)
     client.connect_ok()
-    client.deliver(TOPICS["obc_status"], {"status": "NOMINAL", "profile": "DEMO"})
+    client.deliver(TOPICS["obc_status"], {"status": "NOMINAL", "profile": "GROUND"})
     monkeypatch.setattr(type(service), "interval", property(lambda _self: 0.02))
 
     run_briefly(service)
@@ -148,7 +148,7 @@ def test_a_ground_photo_request_travels_from_the_broker_to_the_disk_and_back(
 ):
     service, client, _ = build(service_factory, monkeypatch, tmp_path)
     client.connect_ok()
-    client.deliver(TOPICS["obc_status"], {"status": "NOMINAL", "profile": "DEMO"})
+    client.deliver(TOPICS["obc_status"], {"status": "NOMINAL", "profile": "GROUND"})
     client.deliver(
         TOPICS["dhs_status"], {"mission": {"id": 42}, "database": str(config.DB_PATH)}
     )

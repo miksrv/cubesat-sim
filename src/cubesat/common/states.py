@@ -95,3 +95,11 @@ CAMERA_ALLOWED_STATES = frozenset({MissionState.NOMINAL})
 RECORDING_STATES = frozenset(
     {MissionState.NOMINAL, MissionState.LOW_POWER, MissionState.SAFE}
 )
+
+
+#: What ``obc_status.mission_start_reason`` carries, and what DHS writes into
+#: ``missions.start_reason``. Two values, and the pair is the point: a mission
+#: that began as a resume is half of a trip whose other half is already in the
+#: archive.
+START_COMMAND = "command"
+START_RESUME = "resume"

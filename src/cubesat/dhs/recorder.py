@@ -64,10 +64,42 @@ _INSERT_RADIO = "INSERT INTO radio_log ({columns}) VALUES ({placeholders})".form
 )
 
 
-class AttitudeBuffer:
-    """Attitude samples between two flushes, decimated and bounded.
+class _Buffer:
+    """Rows waiting for the next flush. Bounded, and the *oldest* go past the cap.
 
-    Two properties, and each is there for a specific failure:
+    If writes are failing (a full card, a read-only filesystem) the flush does
+    not drain the buffer, and an unbounded one would then grow for as long as
+    the service stays up. It is a recorder: staying up through a failing card is
+    the whole point, so the memory has to be finite. The recent rows are the
+    ones a viewer is about to ask for.
+    """
+
+    def __init__(self, capacity: int) -> None:
+        self._rows: deque[dict[str, Any]] = deque(maxlen=capacity)
+
+    def offer(self, row: dict[str, Any] | None) -> bool:
+        """Take one row. Returns whether it was kept."""
+        if row is None:
+            return False
+        self._rows.append(row)
+        return True
+
+    def drain(self) -> list[dict[str, Any]]:
+        """Everything buffered, in arrival order, leaving the buffer empty."""
+        drained = list(self._rows)
+        self._rows.clear()
+        return drained
+
+    def restore(self, rows: list[dict[str, Any]]) -> None:
+        """Put a failed batch back, oldest first, respecting the cap."""
+        self._rows.extendleft(reversed(rows))
+
+    def __len__(self) -> int:
+        return len(self._rows)
+
+
+class AttitudeBuffer(_Buffer):
+    """Attitude samples between two flushes, decimated as well as bounded.
 
     **Decimated on arrival, not on write.** ADCS publishes at 2 Hz, and a
     profile with a ``cadence_scale`` of 0.2 would make that 10.
@@ -77,27 +109,15 @@ class AttitudeBuffer:
     it costs any memory. Smoothness between the samples that are kept is the
     viewer's job: quaternions interpolate, which is most of why the table stores
     them rather than Euler angles.
-
-    **Bounded.** If writes are failing — a full card, a read-only filesystem —
-    the flush does not drain the buffer, and an unbounded one would then grow
-    for as long as the service stays up. It is a recorder: staying up through a
-    failing card is the whole point, so the memory has to be finite. Past the
-    cap the *oldest* samples go, because on a timeline the recent ones are the
-    ones a viewer is about to ask for.
     """
 
     def __init__(self, min_interval: float, capacity: int, log: logging.Logger) -> None:
+        super().__init__(capacity)
         self._min_interval = min_interval
         self._log = log
-        self._samples: deque[dict[str, Any]] = deque(maxlen=capacity)
         #: The ``t`` of the last sample accepted, so the spacing is measured
         #: against what was kept rather than against what arrived.
         self._last_t: float | None = None
-        #: Dropped for arriving too soon, and dropped for overflowing the cap.
-        #: Counted separately: the first is the design working, the second is
-        #: the card not keeping up, and a status message must not confuse them.
-        self.decimated = 0
-        self.overflowed = 0
 
     def offer(self, sample: dict[str, Any] | None) -> bool:
         """Take one sample if it is far enough from the last. Returns whether it was kept."""
@@ -115,29 +135,12 @@ class AttitudeBuffer:
                     "attitude timestamp went backwards; taking the new one as the reference"
                 )
             elif t - self._last_t < self._min_interval:
-                self.decimated += 1
                 return False
-        if len(self._samples) == self._samples.maxlen:
-            self.overflowed += 1
-        self._samples.append(sample)
         self._last_t = t
-        return True
-
-    def drain(self) -> list[dict[str, Any]]:
-        """Everything buffered, in arrival order, leaving the buffer empty."""
-        drained = list(self._samples)
-        self._samples.clear()
-        return drained
-
-    def restore(self, samples: list[dict[str, Any]]) -> None:
-        """Put a failed batch back, oldest first, respecting the cap."""
-        self._samples.extendleft(reversed(samples))
-
-    def __len__(self) -> int:
-        return len(self._samples)
+        return super().offer(sample)
 
 
-class RadioBuffer:
+class RadioBuffer(_Buffer):
     """Radio events between two flushes. Bounded, never decimated.
 
     No ``min_interval``, unlike :class:`AttitudeBuffer`, and that is the point
@@ -145,57 +148,24 @@ class RadioBuffer:
     stands for its neighbours, while a radio session is discrete events — the
     one packet dropped by decimation could be the uplink somebody is trying to
     find in the log. The bound alone protects memory; radio traffic is a beacon
-    a minute in ``NOMINAL``, so the cap is hours of a failing card away. Past
-    it the *oldest* events go, as in the attitude buffer and for the same
-    reason.
+    a minute in ``NOMINAL``, so the cap is hours of a failing card away.
     """
-
-    def __init__(self, capacity: int) -> None:
-        self._events: deque[dict[str, Any]] = deque(maxlen=capacity)
-        #: Dropped for overflowing the cap — the card not keeping up.
-        self.overflowed = 0
-
-    def offer(self, event: dict[str, Any] | None) -> bool:
-        """Take one event. Returns whether it was kept."""
-        if event is None:
-            return False
-        if len(self._events) == self._events.maxlen:
-            self.overflowed += 1
-        self._events.append(event)
-        return True
-
-    def drain(self) -> list[dict[str, Any]]:
-        """Everything buffered, in arrival order, leaving the buffer empty."""
-        drained = list(self._events)
-        self._events.clear()
-        return drained
-
-    def restore(self, events: list[dict[str, Any]]) -> None:
-        """Put a failed batch back, oldest first, respecting the cap."""
-        self._events.extendleft(reversed(events))
-
-    def __len__(self) -> int:
-        return len(self._events)
 
 
 class Recorder:
-    """Writes rows into one open database, and counts what it has written."""
+    """Writes rows into one open database, and counts attitude, radio and failures."""
 
     def __init__(self, conn: sqlite3.Connection, log: logging.Logger) -> None:
         self._conn = conn
         self._log = log
-        #: Rows this recorder has written since it was constructed, and the
-        #: number of writes that failed. Both are reported, because a recorder
-        #: that is failing every write looks identical from the outside to one
-        #: with nothing to record.
-        self.written = 0
+        #: Writes that failed since it was constructed, named in every log line
+        #: about one: the difference between a hiccup and a dead card.
         self.failed = 0
-        #: Counted apart from ``written``: one telemetry row and sixty attitude
-        #: samples are not sixty-one of the same thing, and a status message
-        #: that added them up would say the recorder is doing sixty times more
-        #: than it is.
+        #: Samples written, for the status message. Telemetry rows are counted
+        #: in the table instead (:meth:`count`); adding the two up would say the
+        #: recorder is doing sixty times more than it is.
         self.attitude_written = 0
-        #: Radio events, apart from both for the same reason.
+        #: Radio events written, apart from both for the same reason.
         self.radio_written = 0
 
     def write(self, row: dict[str, Any]) -> bool:
@@ -216,7 +186,6 @@ class Recorder:
                 self.failed,
             )
             return False
-        self.written += 1
         return True
 
     def write_attitude(self, samples: list[dict[str, Any]]) -> bool:

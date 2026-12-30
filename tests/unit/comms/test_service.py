@@ -2101,6 +2101,42 @@ def test_a_config_command_with_no_params_is_refused(comms):
     assert client.last(TOPICS["command_result"])["status"] == "refused"
 
 
+@pytest.mark.parametrize(
+    ("params", "reason"),
+    [
+        ({"beacon": True}, "must be true or false"),
+        ({"beacon_enabled": "false"}, "must be true or false"),
+        ({"api_enabled": True}, "cloud ground station is gone"),
+    ],
+)
+def test_a_config_that_changes_nothing_is_refused_with_the_reason(comms, params, reason):
+    service, client = comms()
+    obc(client)
+    before = service.beacon_enabled
+    command(client, "set_comms_config", params=params)
+    answer = client.last(TOPICS["command_result"])
+    assert answer["status"] == "refused"
+    assert reason in answer["message"]
+    assert service.beacon_enabled is before
+
+
+@pytest.mark.parametrize(
+    ("name", "status", "starts"),
+    [
+        ("ping", "done", "alive"),
+        ("get_system", "done", "cpu="),
+        ("get_position", "refused", "nothing measured yet"),
+    ],
+)
+def test_a_question_asked_over_mqtt_is_answered_there(comms, name, status, starts):
+    service, client = comms()
+    obc(client)
+    command(client, name, request_id="q-1")
+    answer = client.last(TOPICS["command_result"])
+    assert (answer["request_id"], answer["status"]) == ("q-1", status)
+    assert answer["message"].startswith(starts)
+
+
 def test_get_telemetry_is_answered_done(comms):
     service, client = comms()
     obc(client)

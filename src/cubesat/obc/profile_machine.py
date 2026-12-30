@@ -35,8 +35,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from cubesat.common.profiles import ProfileConfig, ProfileError, ProfileSpec
-from cubesat.common.states import MissionMode, Profile
-from cubesat.obc import resume as resume_rule
+from cubesat.common.states import START_COMMAND, START_RESUME, MissionMode, Profile
 
 #: How long after a profile request the platform is considered to be settling —
 #: units stopping and starting on OBC's own instruction. Matches the
@@ -93,7 +92,7 @@ class ProfileMachine:
         #: Why this profile is active: a command, or the satellite putting
         #: itself back where a reset found it. Published on ``obc_status`` and
         #: recorded in the mission row — see ``resume.py``.
-        self.start_reason: str = resume_rule.START_COMMAND
+        self.start_reason: str = START_COMMAND
 
         #: Why the last ``request`` was refused, in a sentence for the ground;
         #: None after one that was sent.
@@ -235,11 +234,7 @@ class ProfileMachine:
             # rename as a mission boundary would split one walk into two.
             if changed or self._requested is not None:
                 self.label = self._requested_label
-                self.start_reason = (
-                    resume_rule.START_RESUME
-                    if self._requested_resume
-                    else resume_rule.START_COMMAND
-                )
+                self.start_reason = START_RESUME if self._requested_resume else START_COMMAND
                 self._arm_ttl(spec, payload)
             self._requested = None
             self._requested_label = None

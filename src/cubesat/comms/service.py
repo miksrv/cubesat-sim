@@ -14,9 +14,9 @@ local dashboard are the only channels now.
 
 **It persists nothing.** No database, no files, no photographs. That used to be
 this service's job and it is now DHS's, for a use case rather than for tidiness:
-in ``FLIGHT`` and in ``SAFE`` the radio goes off while the GNSS track must keep
-recording, and with the recorder living inside the link service, turning the
-link off meant losing the recording. Do not move persistence back here.
+the GNSS track must keep recording whatever happens to the radio, and with the
+recorder living inside the link service, losing the link meant losing the
+recording. Do not move persistence back here.
 
 **The second job is the load-bearing one.** Nothing downstream knows or cares
 which *link* a command arrived on — OBC, PAYLOAD and COMMS itself handle a
@@ -146,6 +146,7 @@ from cubesat.common.topics import (
     RESULT_REFUSED,
     STATUS_ERROR,
     TOPICS,
+    command_of,
 )
 from cubesat.comms import beacon, compact
 from cubesat.comms.mesh import MeshChannel
@@ -164,11 +165,18 @@ REBOOT = "reboot"
 #: cannot mislead.
 LOG_EXCERPT_CHARS = 120
 
+#: The commands COMMS answers itself out of its own caches. These are the ones
+#: that **collapse**: a query is a snapshot of the present, so a newer one
+#: answers the older question too, and five nearly identical telemetry lines in
+#: a row are airtime spent saying the same thing on a shared mesh. Every other
+#: command keeps its own reply — see ``_schedule_ack``.
+QUERIES = frozenset({"ping", "get_position", "get_system", "get_environment", "get_mission"})
+
 #: The commands COMMS answers for. Everything else on ``cubesat/command``
 #: belongs to OBC or PAYLOAD and is ignored in silence — those are not errors,
 #: and a warning per ``take_photo`` would make every photograph look like a
 #: fault on the radio's status topic.
-HANDLED = frozenset({GET_TELEMETRY, SET_COMMS_CONFIG})
+HANDLED = frozenset({GET_TELEMETRY, SET_COMMS_CONFIG}) | QUERIES
 
 #: Parameters ``set_comms_config`` used to take and does not any more, each with
 #: the reason. Named so that an old ground client gets an explanation instead of
@@ -205,14 +213,6 @@ ACK_DELAY_SEC = 10.0
 #: with side effects inside one wake; anything that does is not a conversation.
 MAX_PENDING_ACKS = 8
 
-#: The commands COMMS answers itself out of its own caches. These are the ones
-#: that **collapse**: a query is a snapshot of the present, so a newer one
-#: answers the older question too, and five nearly identical telemetry lines in
-#: a row are airtime spent saying the same thing on a shared mesh. Every other
-#: command keeps its own reply — see ``_schedule_ack``.
-QUERIES = frozenset(
-    {"ping", "get_position", "get_system", "get_environment", "get_mission"}
-)
 
 
 @dataclass
@@ -664,17 +664,19 @@ class CommsService(Service):
         self._mission_rows = rows if isinstance(rows, int) else None
 
     def _on_command(self, data: dict[str, Any]) -> None:
-        name = data.get("command")
-        if not isinstance(name, str) or name not in HANDLED:
+        command = command_of(data, HANDLED)
+        if command is None:
             return
-        self.log.info("command %s", name)
-        raw_id = data.get("request_id")
-        request_id = raw_id if isinstance(raw_id, str) else None
+        name, request_id, params = command
+        self.log.info("command %s (request_id=%s)", name, request_id)
+        if name in QUERIES:
+            self._answer_query(name, request_id)
+            return
         if name == GET_TELEMETRY:
             self._send_telemetry(request_id)
             self.report(name, request_id, RESULT_DONE, "snapshot published on comms/data")
             return
-        refusal = self._set_config(data.get("params"))
+        refusal = self._set_config(params)
         if refusal is not None:
             self.report(name, request_id, RESULT_REFUSED, refusal)
             return
@@ -688,9 +690,22 @@ class CommsService(Service):
             message = f"beacon {state}"
         self.report(name, request_id, RESULT_DONE, message)
 
-    # ── the two commands COMMS answers for ──────────────────────────────────
+    def _answer_query(self, name: str, request_id: str | None) -> None:
+        """A question asked over MQTT, answered with the fields the radio sends.
 
-    def _send_telemetry(self, request_id: Any) -> None:
+        The same words as the air carries, so ``sys`` reads alike on a phone, in
+        a console and from ``mosquitto_pub``.
+        """
+        fields = self._query_reply(name)
+        if fields.get("ok") == "0":
+            self.report(name, request_id, RESULT_REFUSED, "nothing measured yet")
+            return
+        text = " ".join(f"{key}={value}" for key, value in fields.items())
+        self.report(name, request_id, RESULT_DONE, text or "alive")
+
+    # ── the commands COMMS answers for ──────────────────────────────────
+
+    def _send_telemetry(self, request_id: str | None) -> None:
         """Answer with the whole cache on ``cubesat/comms/data``.
 
         Independent of the mission state and of both channel flags: this is a
@@ -701,11 +716,11 @@ class CommsService(Service):
         self.publish(
             "comms_data",
             qos=1,
-            request_id=request_id if isinstance(request_id, str) else None,
+            request_id=request_id,
             **self.packet(),
         )
 
-    def _set_config(self, params: Any) -> str | None:
+    def _set_config(self, params: dict[str, Any]) -> str | None:
         """Turn the scheduled beacon off, or back on, in memory only.
 
         Returns why nothing changed, or None when the flag was applied.
@@ -718,7 +733,7 @@ class CommsService(Service):
         so. The flag resets to the profile's default on restart, which keeps a
         power cycle a way out of any state a command left.
         """
-        if not isinstance(params, dict):
+        if not params:
             self.log.warning("set_comms_config with no params; nothing changed")
             return "set_comms_config needs params; nothing changed"
         # ``lora_enabled`` is the name this parameter had until 2026-09-03, and
@@ -728,12 +743,16 @@ class CommsService(Service):
         # rename landed would have made the rename the fault. The new name wins
         # when both appear — a client that sends both is a client mid-upgrade,
         # and the spelling it learned last is the one it means.
-        for name in ("lora_enabled", "beacon_enabled"):
-            if name in params:
-                self._beacon_requested = bool(params[name])
         for name, reason in RETIRED_PARAMS.items():
             if name in params:
                 self.log.warning("%s is no longer COMMS' to set: %s", name, reason)
+        # A real boolean or nothing: `bool("false")` is True, which would answer
+        # "beacon off" by starting the transmitter.
+        flags = [params[name] for name in ("lora_enabled", "beacon_enabled") if name in params]
+        if not flags or not all(isinstance(flag, bool) for flag in flags):
+            retired = [reason for name, reason in RETIRED_PARAMS.items() if name in params]
+            return "; ".join(retired) or "beacon_enabled must be true or false; nothing changed"
+        self._beacon_requested = flags[-1]
         self.log.info(
             "the beacon is now %s (profile permits lora=%s)",
             self.beacon_enabled,
@@ -1150,7 +1169,7 @@ class CommsService(Service):
         would be a verdict on a capture COMMS never saw, which is the invented
         number this project refuses.
 
-        **Measured 2026-09-03, in `DIAG` on the satellite** (bench check V16, now
+        **Measured 2026-09-03, in `DIAG` on the satellite** (a bench check, now
         closed). ``!photo`` from the phone at 20:20:40; PAYLOAD published the
         frame at 20:20:41.2 — a cold capture, camera opened for it — and the ack
         went out at 20:21:10 carrying ``re=photo ok=1 kb=485``. So the photograph
@@ -1323,7 +1342,7 @@ class CommsService(Service):
         receives perfectly and simply never meets it, which is the hardest kind
         of radio fault to diagnose from the outside. It is on the status topic
         so the answer is one retained message rather than an SSH session, and
-        it is the field that would show bench check V15 having gone the wrong
+        it is the field that would show the channel filter having gone the wrong
         way: every uplink refused, with the reported channel reading 0.
         """
         snapshot: dict[str, Any] = {

@@ -87,10 +87,8 @@ DEVICE_ID = 0x20
 #: immediately afterwards, so ``0x02`` darkens the LED rather than idling the
 #: receiver. Note this had to be an eyeball check: register 36 is **write-only**,
 #: reading back ``0x00`` whatever was written to it, so no amount of software
-#: can confirm the setting. ``RGB_ON`` is the value the bench script writes and
-#: is untested here — the check above only exercised the off path.
+#: can confirm the setting. The bench script turns it on with ``0x05``.
 RGB_OFF = 0x02
-RGB_ON = 0x05
 #: GPS + BeiDou + GLONASS. The default is 3 (GPS + BeiDou); moving to 7 took
 #: satellites in view from 6 to 9 immediately and raised the SNRs. The mode was
 #: measured to survive a power cycle, but it is written on every start anyway:

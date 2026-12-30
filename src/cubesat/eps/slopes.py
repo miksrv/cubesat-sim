@@ -78,7 +78,7 @@ class SlopeEstimator:
         self._external: bool | None = None
 
     def observe(self, value: float, external_power: bool) -> float | None:
-        """Absorb one reading; return the rate in %/h, or None if not yet known."""
+        """Absorb one reading; return the rate in units per hour, or None if not yet known."""
         now = self._clock()
         if external_power != self._external:
             # A new power regime: whatever the pack was doing before the plug
@@ -90,10 +90,6 @@ class SlopeEstimator:
         while self._samples and self._samples[0][0] < cutoff:
             self._samples.popleft()
         return self._slope()
-
-    def reset(self) -> None:
-        self._samples.clear()
-        self._external = None
 
     @property
     def span_sec(self) -> float:
@@ -178,7 +174,3 @@ class MedianWindow:
         while self._samples and self._samples[0][0] < cutoff:
             self._samples.popleft()
         return median(value for _, value in self._samples)
-
-    def reset(self) -> None:
-        self._samples.clear()
-        self._external = None

@@ -106,14 +106,6 @@ def test_a_change_of_power_source_discards_the_history(est):
     assert estimator.observe(58.0, external_power=True) is None
 
 
-def test_reset_forgets_everything_including_the_power_source(est):
-    estimator, clock = est
-    feed(estimator, clock, [60.0 - 0.1 * i for i in range(11)], 30)
-    estimator.reset()
-    assert estimator.span_sec == 0
-    assert estimator.observe(59.0, external_power=False) is None
-
-
 def test_it_needs_at_least_three_points_even_over_a_long_span():
     clock = Clock()
     estimator = SlopeEstimator(WINDOW, min_span_sec=10.0, clock=clock)
@@ -182,14 +174,6 @@ def test_the_median_starts_over_when_the_mains_pin_changes():
         window.observe(3.70, external_power=False)
         clock.advance(10)
     assert window.observe(3.75, external_power=True) == 3.75
-
-
-def test_a_reset_forgets_the_window_and_the_pin():
-    clock = Clock()
-    window = MedianWindow(600.0, clock=clock)
-    window.observe(3.70, external_power=False)
-    window.reset()
-    assert window.observe(3.50, external_power=False) == 3.50
 
 
 @pytest.mark.parametrize("window", [0, -1])

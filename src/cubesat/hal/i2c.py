@@ -37,7 +37,6 @@ class _FileLock:
     """
 
     def __init__(self, path: Path) -> None:
-        self._path = path
         #: Reentrant, and held across the yield: it serialises threads inside
         #: this process while the flock serialises processes.
         self._guard = threading.RLock()
